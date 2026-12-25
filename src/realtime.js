@@ -105,13 +105,16 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
   const send = (uid, message) =>
     push(message).then((ok) => ok || people.forgetToken(message.token, uid)).catch((e) => console.error("push failed:", e.message));
 
-  function stepAway(party, uid, token) {
-    if (!token) return;
-    const entry = { token, at: Date.now(), sent: null, ready: false };
+  function stepAway(party, uid) {
+    const entry = { token: null, at: Date.now(), sent: null };
     party.away.set(uid, entry);
-    // A blink of bad signal isn't leaving.
-    setTimeout(() => {
-      entry.ready = true;
+    // A blink of bad signal isn't leaving, so wait a little before the first message.
+    setTimeout(async () => {
+      try {
+        entry.token = (await people.profiles.get(uid))?.token || null;
+      } catch (e) {
+        console.error("push address failed:", e.message);
+      }
       if (party.away.get(uid) === entry) tellAway(party);
     }, limits.awayPushDelayMs).unref();
   }
@@ -126,7 +129,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       }
       const song = party.isPlaying ? party.current : null;
       const key = song?.id || "waiting";
-      if (!entry.ready || entry.sent === key) continue;
+      if (!entry.token || entry.sent === key) continue;
       entry.sent = key;
       const names = party.present.filter((m) => m.uid !== uid).map((m) => m.username);
       const who = !names.length
@@ -155,6 +158,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     countSong(party);
     const recap = party.recap();
     for (const [uid, { token }] of party.away) {
+      if (!token) continue;
       const body = recap.songs ? `${recap.songs} ${recap.songs === 1 ? "song" : "songs"}, ${recap.people} people. Same again soon?` : "Start another whenever you like.";
       send(uid, { token, title: `${party.name} is a wrap`, body, tag: `party-${party.id}`, channel: "party_live", quiet: true });
     }
@@ -226,7 +230,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     }
     const member = party?.leave(socket.id);
     if (!member) return;
-    if (dropped && !party.away.has(member.uid)) stepAway(party, member.uid, socket.data.token);
+    if (dropped && !party.away.has(member.uid)) stepAway(party, member.uid);
     else if (!dropped) party.away.delete(member.uid);
     publish(party, "members", "votes");
     info(party, party.isHostUser(member.userId) ? `${member.username} (host) stepped out. The music keeps going.` : `${member.username} left`);
@@ -456,7 +460,6 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
 
     // ---- You, between parties ----
     command("HELLO", { schema: schemas.HELLO, bucket: "read", role: "any" }, async ({ data }) => {
-      if (data.token !== undefined) socket.data.token = data.token || null;
       const p = await people.hello(data.userId, data.token);
       const crews = await people.crewsOf(p);
       return {
@@ -469,7 +472,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       member.away = data.away;
       if (data.away) {
         party.skipVotes.delete(member.uid);
-        stepAway(party, member.uid, socket.data.token);
+        stepAway(party, member.uid);
       } else party.away.delete(member.uid);
       publish(party, "members", "votes");
     });

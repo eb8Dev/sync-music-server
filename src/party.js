@@ -86,7 +86,8 @@ class Party {
     return this.hostUserId ? publicId(this.hostUserId) : null;
   }
   get hostSocketId() {
-    for (const [socketId, m] of this.members) if (this.isHostUser(m.userId)) return socketId;
+    // A host who has the app closed can't tell us when a song ends, so others may.
+    for (const [socketId, m] of this.members) if (this.isHostUser(m.userId) && !m.away) return socketId;
     return null;
   }
   person(member) {

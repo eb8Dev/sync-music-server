@@ -218,11 +218,17 @@ test("closing the app sends one quiet line that follows the songs, and coming ba
     await wait(20);
     assert.deepEqual(sent.map((m) => m.title), ["one", "two"]);
     assert.equal(sent[1].tag, sent[0].tag);
+    // In the background the app reconnects by itself, and says it's away before anything else.
+    const quiet = await client();
+    await enter(quiet, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
+    await quiet.emitWithAck("AWAY", { partyId: id, away: true });
+    await wait(60);
+    assert.deepEqual(sent.map((m) => m.title), ["one", "two", "two"]);
     const back = await client();
     await enter(back, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
     await h.emitWithAck("CHANGE_INDEX", { partyId: id, newIndex: 0 });
     await wait(30);
-    assert.equal(sent.length, 2);
+    assert.equal(sent.length, 3);
   }));
 
 test("leaving on purpose sends nothing, dropping off does, and the end is announced", () =>
