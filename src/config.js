@@ -1,0 +1,31 @@
+const bool = (v, d) => (v === undefined ? d : v === "true" || v === "1");
+const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : []);
+
+module.exports = {
+  port: Number(process.env.PORT) || 3000,
+  // Public URL of the web app, e.g. https://syncmusic.app. Invite links open there when set.
+  webAppUrl: (process.env.WEB_APP_URL || "").replace(/\/$/, ""),
+  // Browser origins allowed to call us. Empty means any: we use no cookies, so that is safe.
+  webOrigins: list(process.env.WEB_ORIGINS),
+  youtubeApiKey: process.env.YOUTUBE_API_KEY || "",
+  // One YouTube search costs 100 of the 10,000 free daily units, so cap what we spend.
+  youtubeDailySearches: Number(process.env.YOUTUBE_DAILY_SEARCHES) || 90,
+  persistence: bool(process.env.PERSISTENCE, true),
+  playStoreUrl: "https://play.google.com/store/apps/details?id=com.eb.sync_music",
+
+  limits: {
+    maxParties: 5000,
+    maxPartiesPerUser: 5,
+    maxMembers: 100,
+    maxUpcoming: 100,
+    maxUpcomingPerGuest: 10,
+    keepPlayed: 50,
+    chatHistory: 50,
+    minMembersForVoteSkip: 3,
+    partyIdleMs: 24 * 60 * 60 * 1000,
+    kickCooldownMs: 5 * 60 * 1000,
+    kicksUntilBan: 3,
+    countdownMs: 3000,
+    payloadBytes: 16 * 1024,
+  },
+};
