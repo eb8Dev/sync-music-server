@@ -6,12 +6,20 @@ Express and Socket.IO. Keeps every phone and browser in a party on the same seco
     npm run dev     # http://localhost:3000
     npm test
 
+It runs on Azure Container Apps as `sync-music-api` in `rg-reverse-ludo-prod`, always exactly one copy, because live parties are kept in memory. To deploy:
+
+    az acr build -r reverseludoacr -t sync-music-server:<n> .
+    az containerapp update -g rg-reverse-ludo-prod -n sync-music-api --image reverseludoacr.azurecr.io/sync-music-server:<n>
+
+The first address, `sync-music-server.onrender.com`, still deploys from `main` and only passes everything on (`src/forward.js`), for apps and links that know nothing else. To run the server itself there again, set `FORWARD_TO` to nothing on Render.
+
 Copy `.env.example` for the settings. Without Firebase credentials, parties live in memory only.
 
 | File | What it does |
 |---|---|
 | `src/party.js` | All party rules: queue order, playback clock, votes, mystery mode, recap. No I/O. |
 | `src/realtime.js` | Socket commands, permissions, rate limits, state broadcasts. The protocol is described at the top. |
+| `src/forward.js` | The relay on the old address. |
 | `src/http.js` | Invite pages, party previews, YouTube search and lookup. |
 | `src/people.js` | Between parties: crews, weekly streaks, friends brought. Saved under public ids. |
 | `src/push.js` | Notifications, for people who closed the app during a party and for crews. |

@@ -1,6 +1,8 @@
 const bool = (v, d) => (v === undefined ? d : v === "true" || v === "1");
 const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : []);
 
+const HOME = "https://sync-music-api.yellowmeadow-dd4d2683.centralindia.azurecontainerapps.io";
+
 module.exports = {
   port: Number(process.env.PORT) || 3000,
   // Public URL of the web app, e.g. https://syncmusic.app. Invite links open there when set.
@@ -11,7 +13,8 @@ module.exports = {
   // One YouTube search costs 100 of the 10,000 free daily units, so cap what we spend.
   youtubeDailySearches: Number(process.env.YOUTUBE_DAILY_SEARCHES) || 90,
   // When set, this server only passes everything on to that address.
-  forwardTo: (process.env.FORWARD_TO || "").replace(/\/$/, ""),
+  // Render was our first home; it sets RENDER by itself.
+  forwardTo: (process.env.FORWARD_TO ?? (process.env.RENDER ? HOME : "")).replace(/\/$/, ""),
   relaySecret: process.env.YOUTUBE_API_KEY || "",
   persistence: bool(process.env.PERSISTENCE, true),
   playStoreUrl: "https://play.google.com/store/apps/details?id=com.eb.sync_music",
