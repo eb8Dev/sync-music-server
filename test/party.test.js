@@ -196,3 +196,20 @@ test("search shares one request, caches it and respects the daily cap", async ()
   assert.deepEqual(a[0], { videoId: vid(1), title: "Tom & Jerry", artist: "c", durationMs: 180000 });
   await assert.rejects(yt.search("other"), { code: "SEARCH_LIMIT" });
 });
+
+test("live streams stay out of search and can't be pasted either", async () => {
+  const vid = (n) => String(n).repeat(11);
+  const item = (n, live) => ({ id: { videoId: vid(n) }, snippet: { title: `t${n}`, channelTitle: "c", liveBroadcastContent: live } });
+  const fetchImpl = async (url) => {
+    const live = { items: [{ snippet: { liveBroadcastContent: "live" } }] };
+    const body = url.includes("oembed") ? { title: "t", author_name: "c" }
+      : url.includes("/search?") ? { items: [item(1, "live"), item(2, "none"), item(3, "upcoming")] }
+      : url.includes("part=snippet") ? (url.includes(vid(1)) ? live : { items: [{ snippet: { liveBroadcastContent: "none" } }] })
+      : { items: [] };
+    return { ok: true, json: async () => body };
+  };
+  const yt = createYouTube({ apiKey: "k", fetchImpl });
+  assert.deepEqual((await yt.search("lofi")).map((r) => r.videoId), [vid(2)]);
+  await assert.rejects(yt.video(vid(1)), { code: "UNPLAYABLE" });
+  assert.equal((await yt.video(vid(2))).title, "t");
+});

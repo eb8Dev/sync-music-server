@@ -26,6 +26,7 @@ const isoToMs = (iso) => {
   const [d, h, min, s] = m.slice(1).map((n) => Number(n) || 0);
   return (((d * 24 + h) * 60 + min) * 60 + s) * 1000 || null;
 };
+const isLive = (item) => ![undefined, "none"].includes(item.snippet.liveBroadcastContent);
 const unescape = (s) =>
   s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[e]);
 
@@ -54,12 +55,14 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
   async function runSearch(q) {
     spend();
     const found = await api("search", {
-      part: "snippet", type: "video", videoEmbeddable: "true", videoSyndicated: "true", safeSearch: "moderate", maxResults: "12", q,
+      part: "snippet", type: "video", videoEmbeddable: "true", videoSyndicated: "true", safeSearch: "moderate", maxResults: "20", q,
     });
-    const ids = found.items.map((i) => i.id.videoId);
+    // A live stream has no shared position, so it can never be in sync.
+    const items = found.items.filter((i) => !isLive(i)).slice(0, 12);
+    const ids = items.map((i) => i.id.videoId);
     const details = ids.length ? await api("videos", { part: "contentDetails", id: ids.join(",") }) : { items: [] };
     const durations = new Map(details.items.map((i) => [i.id, isoToMs(i.contentDetails.duration)]));
-    return found.items.map((i) => ({
+    return items.map((i) => ({
       videoId: i.id.videoId,
       title: unescape(i.snippet.title),
       artist: unescape(i.snippet.channelTitle),
@@ -95,10 +98,15 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
       try {
         const url = `https://www.youtube.com/watch?v=${videoId}`;
         const v = await get(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`);
+        if (apiKey) {
+          const { items } = await api("videos", { part: "snippet", id: videoId }).catch(() => ({ items: [] }));
+          if (items.some(isLive)) throw new AppError("UNPLAYABLE", "Live streams can't be kept in sync. Pick a normal video.");
+        }
         const video = { videoId, title: v.title, artist: v.author_name, durationMs: null };
         videos.set(videoId, video);
         return video;
       } catch (e) {
+        if (e instanceof AppError) throw e;
         if (e.status >= 400 && e.status < 500) throw new AppError("UNPLAYABLE", "That video is private or can't be played outside YouTube.");
         throw new AppError("LOOKUP_FAILED", "Couldn't reach YouTube. Try again.");
       }
