@@ -4,12 +4,18 @@ const { createPush } = require("./src/push");
 const { createServer } = require("./src/server");
 
 async function main() {
+  if (config.forwardTo) {
+    const { createRelay, relayKey } = require("./src/forward");
+    createRelay(config.forwardTo, relayKey(config.relaySecret)).listen(config.port, () => console.log(`Passing everything on to ${config.forwardTo}`));
+    return;
+  }
   const db = config.persistence ? connectFirestore() : null;
   const { server, io, store, people } = createServer({ db, push: createPush(messaging()) });
 
   // Restore first, so nobody reconnects to "Party not found". Don't let a slow database block us.
   const restored = store.restore().catch((e) => console.error("restore failed:", e.message));
   await Promise.race([restored, new Promise((r) => setTimeout(r, 10000))]);
+  io.resumeSchedules();
   store.start();
   setInterval(() => people.flush(), 5000).unref();
   server.listen(config.port, () => console.log(`Listening on ${config.port} with ${store.parties.size} parties`));

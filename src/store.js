@@ -69,7 +69,7 @@ class PartyStore {
     const snapshot = await this.collection.get();
     snapshot.forEach((doc) => {
       const data = doc.data();
-      if (Date.now() - (data.lastActiveAt || 0) > limits.partyIdleMs) return void doc.ref.delete().catch(() => {});
+      if (Date.now() - Math.max(data.lastActiveAt || 0, data.startsAt || 0) > limits.partyIdleMs) return void doc.ref.delete().catch(() => {});
       if (!this.parties.has(data.id)) this.parties.set(data.id, Party.restore(data));
     });
     return this.parties.size;

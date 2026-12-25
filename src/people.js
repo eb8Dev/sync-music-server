@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 const { publicId } = require("./party");
 const { AppError } = require("./errors");
-const { limits } = require("./config");
+const { limits, newYear } = require("./config");
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Weeks start on Monday, UTC. */
@@ -84,7 +84,7 @@ class People {
 
   progress(p, now = Date.now()) {
     const alive = weekOf(now) - p.lastWeek <= 1;
-    return { friends: p.friends, weeks: alive ? p.weeks : 0, best: p.best, thisWeek: p.lastWeek === weekOf(now) };
+    return { friends: p.friends, weeks: alive ? p.weeks : 0, best: p.best, thisWeek: p.lastWeek === weekOf(now), newYear: p.newYear || 0 };
   }
 
   /** Remembers who sent the link. It counts later, once they have heard a song together. */
@@ -106,6 +106,10 @@ class People {
       p.best = Math.max(p.best, p.weeks);
       p.lastWeek = week;
       changed.push(p);
+    }
+    if (now >= newYear.from && now <= newYear.to && p.newYear !== newYear.year) {
+      p.newYear = newYear.year;
+      if (!changed.length) changed.push(p);
     }
     if (!p.met) {
       p.met = true;

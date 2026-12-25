@@ -86,6 +86,7 @@ module.exports = {
   CHANGE_INDEX: inParty.extend({ newIndex: z.number().int().min(0) }),
   ADD_TRACK: inParty.extend({ track }),
   TRACK_REF: inParty.extend({ trackId: id }),
+  SCHEDULE: inParty.extend({ at: z.number().int().positive().nullable() }),
   GUESS: inParty.extend({ trackId: id, uid: id }),
   SEEK: inParty.extend({ position: z.number().min(0).max(12 * 3600) }),
   TRACK_ENDED: inParty.extend({ trackId: id.optional(), failed: z.boolean().optional() }),

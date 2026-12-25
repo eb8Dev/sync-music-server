@@ -4,6 +4,7 @@ const config = require("./config");
 const schemas = require("./schemas");
 const { AppError } = require("./errors");
 const { publicId } = require("./party");
+const { relayKey } = require("./forward");
 const { Bucket, KeyedLimiter, RULES } = require("./rateLimit");
 
 const { limits } = config;
@@ -28,7 +29,10 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
   const missesByIp = new KeyedLimiter({ burst: 15, perSecond: 1 / 10 }); // stops code guessing
 
   // Render's proxy appends the real client address, so only the last entry can be trusted.
+  const key = relayKey(config.relaySecret);
   const ipOf = (socket) => {
+    const { "x-relay-key": sent, "x-relay-client": client } = socket.handshake.headers;
+    if (key && sent === key && client) return client;
     const forwarded = trustProxy && socket.handshake.headers["x-forwarded-for"];
     return forwarded ? String(forwarded).split(",").pop().trim() : socket.handshake.address;
   };
@@ -50,6 +54,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     votes: (p) => ({ votes: { ...p.voteState(), voters: [...p.skipVotes] } }),
     theme: (p) => ({ themeIndex: p.themeIndex }),
     crew: (p) => ({ crew: p.crew }),
+    startsAt: (p) => ({ startsAt: p.startsAt }),
   };
   const legacy = {
     queue: (p, room) => room.emit("QUEUE_UPDATED", p.publicQueue()),
@@ -62,6 +67,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     votes: (p, room) => room.emit("VOTE_UPDATE", p.voteState()),
     theme: (p, room) => room.emit("THEME_UPDATE", { themeIndex: p.themeIndex }),
     crew: () => {},
+    startsAt: () => {},
   };
 
   function publish(party, ...changed) {
@@ -94,6 +100,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       rev: party.rev,
       you: member.uid,
       crew: party.crew,
+      startsAt: party.startsAt,
       hostPresent: !!party.hostSocketId,
       playback: party.playback(),
       votes: { ...party.voteState(), voters: [...party.skipVotes] },
@@ -176,10 +183,34 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     io.to(v1(party.id)).emit("INFO", `${result.addedBy} queued "${result.title}". ${who}`);
   }
 
+  // ---- Starting at a set time ----
+  const timers = new Map(); // party id -> timer
+  function arm(party) {
+    clearTimeout(timers.get(party.id));
+    timers.delete(party.id);
+    if (!party.startsAt) return;
+    // Long timers drift, so wake up shortly before and aim again.
+    const left = party.startsAt - Date.now();
+    const timer = setTimeout(() => {
+      if (!store.get(party.id)) return void timers.delete(party.id);
+      if (party.startsAt - Date.now() > 0) return arm(party);
+      timers.delete(party.id);
+      const started = party.startOnTime();
+      publish(party, "startsAt", "playback");
+      if (!started) info(party, "It's time! Add a song to start.");
+    }, Math.max(0, left > 30000 ? left - 15000 : left));
+    timer.unref();
+    timers.set(party.id, timer);
+  }
+  /** After a restart, pick up the parties that are still waiting. */
+  const resumeSchedules = () => {
+    for (const party of store.parties.values()) arm(party);
+  };
+
   function startPlayback(party) {
     party.countdown = null;
     if (!store.get(party.id) || !party.current) return;
-    if (party.play()) publish(party, "playback");
+    if (party.play()) publish(party, "startsAt", "playback");
   }
   function cancelCountdown(party) {
     clearTimeout(party.countdown);
@@ -370,6 +401,12 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     });
 
     // ---- Playback ----
+    command("SCHEDULE", { schema: schemas.SCHEDULE, bucket: "control", role: "host" }, ({ party, data }) => {
+      cancelCountdown(party);
+      party.schedule(data.at);
+      arm(party);
+      publish(party, "startsAt");
+    });
     command("COUNTDOWN", { schema: schemas.IN_PARTY, bucket: "control", role: "host" }, ({ party }) => {
       if (!party.current) throw new AppError("QUEUE_EMPTY", "Add a song first.");
       if (party.isPlaying || party.countdown) return;
@@ -379,7 +416,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     command("PLAY", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
       cancelCountdown(party);
       party.play();
-      publish(party, "playback");
+      publish(party, "startsAt", "playback");
     });
     command("PAUSE", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
       cancelCountdown(party);
@@ -529,13 +566,14 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       if (party.isPlaying && party.members.size) {
         toAll(party).volatile.emit("SYNC", { ...party.playback(now), trackId: party.current?.id });
       }
-      if (now - party.lastActiveAt > limits.partyIdleMs) endParty(party, "This party went quiet, so we closed it.");
+      if (now - Math.max(party.lastActiveAt, party.startsAt || 0) > limits.partyIdleMs) endParty(party, "This party went quiet, so we closed it.");
     }
     for (const limiter of [connectsByIp, createsByIp, missesByIp]) limiter.sweep(now);
   }, 5000);
   heartbeat.unref();
   io.engine.on("close", () => clearInterval(heartbeat));
 
+  io.resumeSchedules = resumeSchedules;
   return io;
 }
 

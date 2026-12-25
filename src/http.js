@@ -1,8 +1,9 @@
 const express = require("express");
 const helmet = require("helmet");
-const { rateLimit } = require("express-rate-limit");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const config = require("./config");
 const { AppError } = require("./errors");
+const { relayKey } = require("./forward");
 const { parseVideoId } = require("./videoId");
 
 const STATUS = { PARTY_NOT_FOUND: 404, UNPLAYABLE: 422, BAD_INPUT: 400, SEARCH_LIMIT: 429, SEARCH_OFF: 503 };
@@ -18,6 +19,7 @@ a+a{background:none;color:#f7f2ff;box-shadow:inset 0 0 0 2px #4a2f74}</style></h
 
 function createApp({ store, youtube }) {
   const app = express();
+  const relay = relayKey(config.relaySecret);
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
   app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], styleSrc: ["'unsafe-inline'"] } } }));
@@ -59,6 +61,7 @@ function createApp({ store, youtube }) {
   });
   const limit = (perMinute) =>
     rateLimit({
+      keyGenerator: (req) => (relay && req.get("x-relay-key") === relay && req.get("x-relay-client")) || ipKeyGenerator(req.ip),
       windowMs: 60000,
       limit: perMinute,
       standardHeaders: "draft-7",

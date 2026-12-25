@@ -299,7 +299,7 @@ test("a friend counts once, after a song together", () =>
     await listen();
     await wait(30);
     const { progress } = await h.emitWithAck("HELLO", { userId: uuid("host") });
-    assert.deepEqual(progress, { friends: 1, weeks: 1, best: 1, thisWeek: true });
+    assert.deepEqual(progress, { friends: 1, weeks: 1, best: 1, thisWeek: true, newYear: 0 });
   }));
 
 test("streaks go up week by week, and a missed week starts over", async () => {
@@ -314,3 +314,75 @@ test("streaks go up week by week, and a missed week starts over", async () => {
   await people.credit(uid, start + 5 * WEEK);
   assert.deepEqual([p.weeks, p.best], [1, 3]);
 });
+
+test("a party starts by itself at the set time, from the first second", () =>
+  withServer(async ({ client, enter, store }) => {
+    const h = await client(), g = await client();
+    const { id } = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "H" });
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "G" });
+    await h.emitWithAck("ADD_TRACK", { partyId: id, track: { url: YT, title: "one" } });
+    const at = Date.now() + 5400;
+    assert.equal((await g.emitWithAck("SCHEDULE", { partyId: id, at })).ok, false, "only the host");
+    assert.equal((await h.emitWithAck("SCHEDULE", { partyId: id, at: Date.now() - 1 })).ok, false);
+    const told = once(g, "PARTY_PATCH");
+    assert.equal((await h.emitWithAck("SCHEDULE", { partyId: id, at })).ok, true);
+    assert.equal((await told).startsAt, at);
+    const patch = await new Promise((r) => g.on("PARTY_PATCH", (p) => p.playback?.isPlaying && r(p)));
+    assert.equal(patch.playback.startedAt, at);
+    assert.equal(patch.startsAt, null);
+    assert.ok(Date.now() - at < 500, "on time");
+    assert.equal(store.get(id).startsAt, null);
+  }));
+
+test("a set time survives a restart, and starting early clears it", () => {
+  const { Party } = require("../src/party");
+  const now = Date.now();
+  const p = new Party({ id: "AAAAAA", hostUserId: "h", name: "x", isPublic: false, mode: "party" });
+  const me = p.join("s", { userId: "h", username: "H", avatar: "🎧" }).member;
+  p.addTrack(me, { videoId: "dQw4w9WgXcQ", title: "one" });
+  p.schedule(now + 60000, now);
+  const back = Party.restore(JSON.parse(JSON.stringify(p)));
+  assert.equal(back.startsAt, now + 60000);
+  back.play(now);
+  assert.equal(back.startsAt, null);
+  assert.equal(p.startOnTime(now + 60200), true);
+  assert.equal(p.positionMs(now + 60200), 200);
+});
+
+test("the New Year character needs a song together around midnight", async () => {
+  const { People } = require("../src/people");
+  const { newYear } = require("../src/config");
+  const people = new People();
+  const { uid } = await people.hello(uuid("me"));
+  await people.credit(uid, newYear.from - 1);
+  assert.equal(people.progress(await people.hello(uuid("me"))).newYear, 0);
+  const changed = await people.credit(uid, Date.UTC(2026, 11, 31, 18, 30)); // midnight in India
+  assert.equal(changed.length, 1);
+  assert.equal(people.progress(changed[0]).newYear, 2027);
+});
+
+test("the old address passes pages, sockets and the caller's address on to the new one", () =>
+  withServer(async ({ url, store }) => {
+    const { createRelay } = require("../src/forward");
+    const relay = createRelay(url, null);
+    await new Promise((r) => relay.listen(0, r));
+    const old = `http://localhost:${relay.address().port}`;
+    const s = connect(old, { transports: ["websocket"], forceNew: true });
+    try {
+      assert.equal((await fetch(`${old}/healthz`)).status, 200);
+      assert.equal((await fetch(`${old}/join/ABCDEF`, { redirect: "manual" })).status, 200);
+      await once(s, "connect");
+      const ack = await s.emitWithAck("CREATE_PARTY", { v: 2, userId: uuid("host"), username: "H" });
+      assert.equal(ack.ok, true);
+      assert.ok(store.get(ack.partyId), "the party lives on the new server");
+      const gone = once(s, "disconnect");
+      s.io.engine.close();
+      await gone;
+      await wait(50);
+      assert.equal(store.get(ack.partyId).members.size, 0, "leaving is noticed too");
+    } finally {
+      s.disconnect();
+      relay.closeAllConnections();
+      relay.close();
+    }
+  }));

@@ -1,6 +1,6 @@
 const crypto = require("crypto");
 const { AppError } = require("./errors");
-const { limits } = require("./config");
+const { limits, newYear } = require("./config");
 
 const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O, 1/I/L
 const DEFAULT_SETTINGS = {
@@ -33,6 +33,7 @@ class Party {
     this.themeIndex = 0;
     this.settings = { ...DEFAULT_SETTINGS };
     this.kicks = {}; // userId -> { count, until }
+    this.startsAt = null; // when the host wants the music to start by itself
     this.crew = null; // { id, name, members: [uid] }
     this.stats = { played: 0, listenedMs: 0, reactions: 0, emojis: {}, people: {}, top: null };
     this.createdAt = now;
@@ -154,7 +155,30 @@ class Party {
     if (!this.current) throw new AppError("QUEUE_EMPTY", "Add a song first.");
     this.isPlaying = true;
     this.ranOut = false;
+    this.startsAt = null;
     this.startedAt = now - this.elapsed;
+    return true;
+  }
+
+  /** Sets when the first song starts, or clears it. */
+  schedule(at, now = Date.now()) {
+    if (at === null) {
+      this.startsAt = null;
+      return;
+    }
+    if (this.isPlaying) throw new AppError("BAD_INPUT", "The music is already on.");
+    if (at < now + 5000) throw new AppError("BAD_INPUT", "Pick a time that's still to come.");
+    if (at > now + limits.maxScheduleMs) throw new AppError("BAD_INPUT", "Pick a time in the next 7 days.");
+    this.startsAt = at;
+  }
+
+  /** The moment has come. The song counts from the set time, even if our timer was a little late. */
+  startOnTime(now = Date.now()) {
+    const at = this.startsAt;
+    this.startsAt = null;
+    if (!at || this.isPlaying || !this.current) return false;
+    this.play(now);
+    if (this.elapsed === 0 && now - at < 5000) this.startedAt = at;
     return true;
   }
 
@@ -182,6 +206,7 @@ class Party {
   startCurrent(now) {
     this.elapsed = 0;
     this.startedAt = now;
+    this.startsAt = null;
     this.isPlaying = true;
     this.ranOut = false;
     this.skipVotes.clear();
@@ -426,6 +451,7 @@ class Party {
     const [emoji] = Object.entries(emojis).sort((a, b) => b[1] - a[1]);
     return {
       partyId: this.id,
+      newYear: now >= newYear.from && now <= newYear.to ? newYear.year : null,
       name: this.name,
       songs: played + (live >= 15000 ? 1 : 0),
       minutes: Math.round((listenedMs + Math.min(live, track?.durationMs ?? live)) / 60000),
