@@ -367,10 +367,11 @@ test("the old address passes pages, sockets and the caller's address on to the n
     const relay = createRelay(url, null);
     await new Promise((r) => relay.listen(0, r));
     const old = `http://localhost:${relay.address().port}`;
-    const s = connect(old, { transports: ["websocket"], forceNew: true });
+    const s = connect(old, { transports: ["websocket"], forceNew: true, autoConnect: false });
     try {
       assert.equal((await fetch(`${old}/healthz`)).status, 200);
       assert.equal((await fetch(`${old}/join/ABCDEF`, { redirect: "manual" })).status, 200);
+      s.connect();
       await once(s, "connect");
       const ack = await s.emitWithAck("CREATE_PARTY", { v: 2, userId: uuid("host"), username: "H" });
       assert.equal(ack.ok, true);
