@@ -22,7 +22,8 @@ function createRelay(target, key) {
     headers: {
       ...req.headers,
       host: to.host,
-      "x-relay-client": String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim(),
+      // Render sits behind Cloudflare, which says who the caller really is and ignores what they claim.
+      "x-relay-client": String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim(),
       ...(key && { "x-relay-key": key }),
     },
   });
