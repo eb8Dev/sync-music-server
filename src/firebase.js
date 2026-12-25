@@ -19,4 +19,7 @@ function connectFirestore() {
     return null;
   }
 }
-module.exports = { connectFirestore };
+
+const messaging = () => (admin.apps.length ? admin.messaging() : null);
+
+module.exports = { connectFirestore, messaging };

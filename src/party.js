@@ -33,6 +33,7 @@ class Party {
     this.themeIndex = 0;
     this.settings = { ...DEFAULT_SETTINGS };
     this.kicks = {}; // userId -> { count, until }
+    this.crew = null; // { id, name, members: [uid] }
     this.stats = { played: 0, listenedMs: 0, reactions: 0, emojis: {}, people: {}, top: null };
     this.createdAt = now;
     this.lastActiveAt = now;
@@ -46,11 +47,12 @@ class Party {
     this.chat = [];
     this.rev = 0;
     this.countdown = null; // running start timer
+    this.away = new Map(); // uid -> { token, at, sent }: people who closed the app but didn't leave
   }
 
   // ---- Saving ----
   toJSON() {
-    const { members, skipVotes, guesses, chat, rev, countdown, ...saved } = this;
+    const { members, skipVotes, guesses, chat, rev, countdown, away, ...saved } = this;
     return saved;
   }
 
@@ -369,8 +371,13 @@ class Party {
   }
 
   // ---- Crowd ----
+  /** People looking at the party right now. */
+  get present() {
+    return [...this.members.values()].filter((m) => !m.away);
+  }
+
   voteState() {
-    const size = this.members.size;
+    const size = this.present.length;
     const enabled = this.settings.voteSkip && size >= limits.minMembersForVoteSkip;
     return { votes: this.skipVotes.size, required: enabled ? Math.ceil(size / 2) : 0, enabled };
   }
@@ -427,6 +434,10 @@ class Party {
       topTrack: top,
       topDj: best("hype") || best("added"),
       bestGuesser: best("points"),
+      crowd: Object.values(people)
+        .sort((a, b) => b.hype + b.added - (a.hype + a.added))
+        .slice(0, 8)
+        .map(({ name, avatar }) => ({ name, avatar })),
     };
   }
 
@@ -440,7 +451,7 @@ class Party {
   publicMembers() {
     const hostUid = this.hostUid;
     return [...this.members].map(([id, m]) => ({
-      id, userId: m.uid, username: m.username, avatar: m.avatar, isHost: m.uid === hostUid,
+      id, userId: m.uid, username: m.username, avatar: m.avatar, isHost: m.uid === hostUid, away: !!m.away,
     }));
   }
   playback(now = Date.now()) {

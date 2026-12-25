@@ -1,14 +1,17 @@
 const config = require("./src/config");
-const { connectFirestore } = require("./src/firebase");
+const { connectFirestore, messaging } = require("./src/firebase");
+const { createPush } = require("./src/push");
 const { createServer } = require("./src/server");
 
 async function main() {
-  const { server, io, store } = createServer({ db: config.persistence ? connectFirestore() : null });
+  const db = config.persistence ? connectFirestore() : null;
+  const { server, io, store, people } = createServer({ db, push: createPush(messaging()) });
 
   // Restore first, so nobody reconnects to "Party not found". Don't let a slow database block us.
   const restored = store.restore().catch((e) => console.error("restore failed:", e.message));
   await Promise.race([restored, new Promise((r) => setTimeout(r, 10000))]);
   store.start();
+  setInterval(() => people.flush(), 5000).unref();
   server.listen(config.port, () => console.log(`Listening on ${config.port} with ${store.parties.size} parties`));
 
   let stopping = false;
@@ -16,7 +19,7 @@ async function main() {
     if (stopping) return;
     stopping = true;
     setTimeout(() => process.exit(1), 8000).unref();
-    await store.stop(); // save before clients drop
+    await Promise.all([store.stop(), people.flush()]); // save before clients drop
     await io.close();
     process.exit(0);
   };

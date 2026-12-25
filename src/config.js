@@ -27,5 +27,10 @@ module.exports = {
     kicksUntilBan: 3,
     countdownMs: 3000,
     payloadBytes: 16 * 1024,
+    maxCrewSize: 50,
+    maxCrewsPerPerson: 20,
+    crewCallEveryMs: 10 * 60 * 1000,
+    awayPushDelayMs: 5000,
+    awayPushForMs: 3 * 60 * 60 * 1000,
   },
 };

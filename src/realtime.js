@@ -3,6 +3,7 @@ const { Server } = require("socket.io");
 const config = require("./config");
 const schemas = require("./schemas");
 const { AppError } = require("./errors");
+const { publicId } = require("./party");
 const { Bucket, KeyedLimiter, RULES } = require("./rateLimit");
 
 const { limits } = config;
@@ -16,7 +17,7 @@ const LEGACY_COUNTDOWN = "##COUNTDOWN##";
  *  client sends RESYNC.
  *  v1 is the app released in February 2026. It gets one event per field and plain ERROR strings.
  */
-function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}) {
+function attachRealtime(httpServer, store, { db = null, people, push, trustProxy = true } = {}) {
   const io = new Server(httpServer, {
     cors: { origin: config.webOrigins.length ? config.webOrigins : "*" },
     maxHttpBufferSize: limits.payloadBytes,
@@ -48,6 +49,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     settings: (p) => ({ settings: p.settings }),
     votes: (p) => ({ votes: { ...p.voteState(), voters: [...p.skipVotes] } }),
     theme: (p) => ({ themeIndex: p.themeIndex }),
+    crew: (p) => ({ crew: p.crew }),
   };
   const legacy = {
     queue: (p, room) => room.emit("QUEUE_UPDATED", p.publicQueue()),
@@ -59,6 +61,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     settings: (p, room) => room.emit("SETTINGS_UPDATE", p.settings),
     votes: (p, room) => room.emit("VOTE_UPDATE", p.voteState()),
     theme: (p, room) => room.emit("THEME_UPDATE", { themeIndex: p.themeIndex }),
+    crew: () => {},
   };
 
   function publish(party, ...changed) {
@@ -67,6 +70,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     io.to(v2(party.id)).emit("PARTY_PATCH", Object.assign({ rev: party.rev }, ...changed.map((c) => fields[c](party))));
     const room = io.to(v1(party.id));
     for (const c of changed) legacy[c](party, room);
+    if (changed.includes("playback")) tellAway(party);
   }
 
   const info = (party, message) => toAll(party).emit("INFO", message);
@@ -89,6 +93,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
       // v2 only; v1 ignores these
       rev: party.rev,
       you: member.uid,
+      crew: party.crew,
       hostPresent: !!party.hostSocketId,
       playback: party.playback(),
       votes: { ...party.voteState(), voters: [...party.skipVotes] },
@@ -96,9 +101,66 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     };
   }
 
+  // ---- People who closed the app but didn't leave ----
+  const send = (uid, message) =>
+    push(message).then((ok) => ok || people.forgetToken(message.token, uid)).catch((e) => console.error("push failed:", e.message));
+
+  function stepAway(party, uid, token) {
+    if (!token) return;
+    const entry = { token, at: Date.now(), sent: null, ready: false };
+    party.away.set(uid, entry);
+    // A blink of bad signal isn't leaving.
+    setTimeout(() => {
+      entry.ready = true;
+      if (party.away.get(uid) === entry) tellAway(party);
+    }, limits.awayPushDelayMs).unref();
+  }
+
+  /** One quiet line on their lock screen: the song and who's in. It changes with the song. */
+  function tellAway(party, now = Date.now()) {
+    if (!store.get(party.id)) return;
+    for (const [uid, entry] of party.away) {
+      if (now - entry.at > limits.awayPushForMs) {
+        party.away.delete(uid);
+        continue;
+      }
+      const song = party.isPlaying ? party.current : null;
+      const key = song?.id || "waiting";
+      if (!entry.ready || entry.sent === key) continue;
+      entry.sent = key;
+      const names = party.present.filter((m) => m.uid !== uid).map((m) => m.username);
+      const who = !names.length
+        ? "Tap to pick it back up."
+        : names.length === 1
+          ? `${names[0]} is still in. Tap to hop back.`
+          : `${names[0]}, ${names.length === 2 ? names[1] : `${names[1]} and ${names.length - 2} more`} are in. Tap to hop back.`;
+      send(uid, { token: entry.token, title: song ? song.title : party.name, body: who, tag: `party-${party.id}`, channel: "party_live", code: party.id, quiet: true });
+    }
+  }
+
+  /** A song that people heard together keeps streaks alive and counts the friends they brought. */
+  function countSong(party) {
+    const here = party.present;
+    if (here.length < 2 || !party.current || party.positionMs() < 15000) return;
+    (async () => {
+      const changed = new Map();
+      for (const { uid } of here) for (const p of await people.credit(uid)) changed.set(p.uid, p);
+      for (const [socketId, m] of party.members) {
+        if (changed.has(m.uid)) io.to(socketId).emit("PROGRESS", people.progress(changed.get(m.uid)));
+      }
+    })().catch((e) => console.error("progress failed:", e.message));
+  }
+
   function endParty(party, message) {
+    countSong(party);
+    const recap = party.recap();
+    for (const [uid, { token }] of party.away) {
+      const body = recap.songs ? `${recap.songs} ${recap.songs === 1 ? "song" : "songs"}, ${recap.people} people. Same again soon?` : "Start another whenever you like.";
+      send(uid, { token, title: `${party.name} is a wrap`, body, tag: `party-${party.id}`, channel: "party_live", quiet: true });
+    }
+    party.away.clear();
     clearTimeout(party.countdown);
-    toAll(party).emit("PARTY_ENDED", { message, recap: party.recap() });
+    toAll(party).emit("PARTY_ENDED", { message, recap });
     io.in([v1(party.id), v2(party.id)]).socketsLeave([v1(party.id), v2(party.id)]);
     store.remove(party.id);
   }
@@ -125,6 +187,10 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     // One party per connection: joining another one leaves the first.
     if (socket.data.partyId && socket.data.partyId !== party.id) exit(socket);
     const { member, replaced } = party.join(socket.id, input);
+    party.away.delete(member.uid);
+    if (input.from && party.stats.people[input.from]) {
+      people.invited(input.userId, input.from).catch((e) => console.error("invite failed:", e.message));
+    }
     for (const id of replaced) {
       const old = io.sockets.sockets.get(id);
       if (!old) continue;
@@ -150,7 +216,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     return { partyId: party.id };
   }
 
-  function exit(socket) {
+  function exit(socket, { dropped = false } = {}) {
     const party = store.get(socket.data.partyId);
     const partyId = socket.data.partyId;
     socket.data.partyId = null;
@@ -160,6 +226,8 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     }
     const member = party?.leave(socket.id);
     if (!member) return;
+    if (dropped && !party.away.has(member.uid)) stepAway(party, member.uid, socket.data.token);
+    else if (!dropped) party.away.delete(member.uid);
     publish(party, "members", "votes");
     info(party, party.isHostUser(member.userId) ? `${member.username} (host) stepped out. The music keeps going.` : `${member.username} left`);
     // Someone leaving can tip a skip vote that was one short.
@@ -168,6 +236,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
   }
 
   function skipByVote(party) {
+    countSong(party);
     const result = party.advance();
     publish(party, "queue", "playback", "votes");
     reveal(party, result);
@@ -180,6 +249,8 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     if (!missesByIp.take(ipOf(socket))) throw new AppError("RATE_LIMITED", "Too many tries. Wait a minute.");
     throw new AppError("PARTY_NOT_FOUND", "Party not found");
   }
+
+  const livePartyOf = (crewId) => [...store.parties.values()].find((p) => p.crew?.id === crewId && p.present.length > 0);
 
   io.on("connection", (socket) => {
     const buckets = Object.fromEntries(Object.entries(RULES).map(([k, rule]) => [k, new Bucket(rule)]));
@@ -224,10 +295,24 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     }
 
     // ---- Session ----
-    command("CREATE_PARTY", { schema: schemas.CREATE_PARTY, bucket: "session", role: "any" }, ({ data }) => {
+    command("CREATE_PARTY", { schema: schemas.CREATE_PARTY, bucket: "session", role: "any" }, async ({ data }) => {
+      const crew = data.crewId && data.userId ? await people.crewFor(data.userId, data.crewId) : null;
+      const live = crew && livePartyOf(crew.id);
+      if (live) {
+        live.assertCanJoin(data.userId);
+        return enter(socket, live, data);
+      }
       if (!createsByIp.take(ipOf(socket))) throw new AppError("RATE_LIMITED", "Too many new parties. Wait a minute.");
       const userId = data.userId || crypto.randomUUID();
       const party = store.create({ hostUserId: userId, name: data.name, isPublic: data.isPublic, mode: data.mode });
+      if (crew) {
+        party.crew = { id: crew.id, name: crew.name, members: crew.members.map((m) => m.uid) };
+        const uid = publicId(userId);
+        const others = await people.call(crew, uid);
+        for (const p of others) {
+          send(p.uid, { token: p.token, title: `${data.username} started ${crew.name}`, body: "Tap to get in.", tag: `party-${party.id}`, channel: "crew", code: party.id });
+        }
+      }
       return enter(socket, party, { ...data, userId });
     });
 
@@ -268,6 +353,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     });
     command("KICK_USER", { schema: schemas.KICK_USER, bucket: "control", role: "host" }, ({ party, data }) => {
       const kicked = party.kick(data.targetId);
+      party.away.delete(kicked.uid);
       const target = io.sockets.sockets.get(data.targetId);
       if (target) {
         target.emit("KICKED", "The host removed you from the party.");
@@ -302,12 +388,14 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
     });
     command("CHANGE_INDEX", { schema: schemas.CHANGE_INDEX, bucket: "control", role: "control" }, ({ party, data }) => {
       cancelCountdown(party);
+      if (data.newIndex < party.queue.length) countSong(party);
       const result = party.goTo(data.newIndex);
       publish(party, "queue", "playback", "votes");
       reveal(party, result);
     });
     command("TRACK_ENDED", { schema: schemas.TRACK_ENDED, bucket: "control", quiet: true }, ({ party, member, data }) => {
       if (!party.acceptsEnd(member, data.trackId)) return;
+      if (!data.failed) countSong(party);
       const result = party.advance();
       publish(party, "queue", "playback", "votes");
       reveal(party, result);
@@ -366,6 +454,53 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
       toAll(party).emit("CHAT_MESSAGE", message);
     });
 
+    // ---- You, between parties ----
+    command("HELLO", { schema: schemas.HELLO, bucket: "read", role: "any" }, async ({ data }) => {
+      if (data.token !== undefined) socket.data.token = data.token || null;
+      const p = await people.hello(data.userId, data.token);
+      const crews = await people.crewsOf(p);
+      return {
+        progress: people.progress(p),
+        crews: crews.map((c) => ({ id: c.id, name: c.name, members: c.members, live: livePartyOf(c.id)?.id || null })),
+      };
+    });
+    command("AWAY", { schema: schemas.AWAY, bucket: "read" }, ({ party, member, data }) => {
+      if (!!member.away === data.away) return;
+      member.away = data.away;
+      if (data.away) {
+        party.skipVotes.delete(member.uid);
+        stepAway(party, member.uid, socket.data.token);
+      } else party.away.delete(member.uid);
+      publish(party, "members", "votes");
+    });
+    command("SAVE_CREW", { schema: schemas.SAVE_CREW, bucket: "session" }, async ({ party, member, data }) => {
+      if (party.crew) throw new AppError("DUPLICATE", "This party already has a crew. Join it.");
+      party.crew = { id: "", name: data.name, members: [] }; // nobody else can make one meanwhile
+      try {
+        const crew = await people.makeCrew(member, data.name);
+        party.crew = { id: crew.id, name: crew.name, members: [member.uid] };
+      } catch (e) {
+        party.crew = null;
+        throw e;
+      }
+      publish(party, "crew");
+      io.to(v2(party.id)).emit("INFO", `${member.username} made this a crew: ${party.crew.name}. Join it from the people list.`);
+    });
+    command("JOIN_CREW", { schema: schemas.IN_PARTY, bucket: "session" }, async ({ party, member }) => {
+      if (!party.crew?.id) throw new AppError("NOT_FOUND", "There's no crew here yet.");
+      const crew = await people.joinCrew(member, party.crew.id);
+      party.crew = { id: crew.id, name: crew.name, members: crew.members.map((m) => m.uid) };
+      publish(party, "crew");
+    });
+    command("LEAVE_CREW", { schema: schemas.LEAVE_CREW, bucket: "session", role: "any" }, async ({ data }) => {
+      await people.leaveCrew(data.userId, data.crewId);
+      const party = livePartyOf(data.crewId);
+      if (!party) return;
+      const uid = publicId(data.userId);
+      party.crew = { ...party.crew, members: party.crew.members.filter((m) => m !== uid) };
+      publish(party, "crew");
+    });
+
     // ---- Everything else ----
     command("SUBMIT_TICKET", { schema: schemas.SUBMIT_TICKET, bucket: "ticket", role: "any" }, async ({ data }) => {
       if (!db) throw new AppError("UNAVAILABLE", "Support is offline right now. Email us instead.");
@@ -381,7 +516,7 @@ function attachRealtime(httpServer, store, { db = null, trustProxy = true } = {}
       typeof ack === "function" ? ack(reply) : socket.emit("PONG", reply);
     });
 
-    socket.on("disconnect", () => exit(socket));
+    socket.on("disconnect", () => exit(socket, { dropped: true }));
   });
 
   // ---- Heartbeat ----

@@ -12,8 +12,8 @@ const once = (s, e) =>
     s.once(e, (d) => (clearTimeout(t), res(d)));
   });
 
-async function withServer(run) {
-  const { server, io, store } = createServer();
+async function withServer(run, options) {
+  const { server, io, store, people } = createServer(options);
   await new Promise((r) => server.listen(0, r));
   const url = `http://localhost:${server.address().port}`;
   const sockets = [];
@@ -30,7 +30,7 @@ async function withServer(run) {
     return state;
   };
   try {
-    await run({ url, client, enter, store });
+    await run({ url, client, enter, store, people });
   } finally {
     sockets.forEach((s) => s.disconnect());
     await io.close();
@@ -152,7 +152,7 @@ test("v1: the February app still works, in the same room as v2", () =>
     old.emit("RECONNECT_AS_HOST", { userId: "old-host-id", partyId: state.id, username: "eb", avatar: "🎧" });
     assert.equal((await update).hostId, old.id);
 
-    const size = once(old, "PARTY_SIZE");
+    const size = new Promise((r) => old.on("PARTY_SIZE", (d) => d.size === 2 && r(d)));
     await enter(g, "JOIN_PARTY", { partyId: state.id, userId: "guest-secret", username: "G" });
     assert.equal((await size).size, 2);
 
@@ -182,3 +182,129 @@ test("v1: the February app still works, in the same room as v2", () =>
     old.emit("JOIN_PARTY", { partyId: "ZZZZZZ", userId: "old-host-id" });
     assert.equal(await error, "Party not found");
   }));
+
+const uuid = (n) => `${n}-secret-id`;
+async function pushes(run) {
+  const sent = [];
+  const { limits } = require("../src/config");
+  const delay = limits.awayPushDelayMs;
+  limits.awayPushDelayMs = 20;
+  try {
+    await withServer((ctx) => run({ ...ctx, sent }), { push: async (m) => (sent.push(m), m.token !== "dead") });
+  } finally {
+    limits.awayPushDelayMs = delay;
+  }
+}
+
+test("closing the app sends one quiet line that follows the songs, and coming back stops it", () =>
+  pushes(async ({ client, enter, sent }) => {
+    const h = await client(), g = await client();
+    const { id } = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "Meera", name: "Roof" });
+    await g.emitWithAck("HELLO", { userId: uuid("guest"), token: "phone" });
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
+    for (const [url, title] of [[YT, "one"], [YT2, "two"]]) await h.emitWithAck("ADD_TRACK", { partyId: id, track: { url, title } });
+    await h.emitWithAck("PLAY", { partyId: id });
+    const seen = once(h, "PARTY_PATCH");
+    assert.equal((await g.emitWithAck("AWAY", { partyId: id, away: true })).ok, true);
+    assert.equal((await seen).members.find((m) => m.username === "Dev").away, true);
+    await wait(60);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].title, "one");
+    assert.match(sent[0].body, /Meera is still in/);
+    g.disconnect(); // the phone froze the app
+    await wait(60);
+    assert.equal(sent.length, 1, "no second message for the same song");
+    await h.emitWithAck("CHANGE_INDEX", { partyId: id, newIndex: 1 });
+    await wait(20);
+    assert.deepEqual(sent.map((m) => m.title), ["one", "two"]);
+    assert.equal(sent[1].tag, sent[0].tag);
+    const back = await client();
+    await enter(back, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
+    await h.emitWithAck("CHANGE_INDEX", { partyId: id, newIndex: 0 });
+    await wait(30);
+    assert.equal(sent.length, 2);
+  }));
+
+test("leaving on purpose sends nothing, dropping off does, and the end is announced", () =>
+  pushes(async ({ client, enter, sent }) => {
+    const h = await client(), a = await client(), b = await client();
+    const { id } = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "H", name: "Roof" });
+    for (const [s, n] of [[a, "aaa"], [b, "bbb"]]) {
+      await s.emitWithAck("HELLO", { userId: uuid(n), token: n });
+      await enter(s, "JOIN_PARTY", { partyId: id, userId: uuid(n), username: n });
+    }
+    await a.emitWithAck("LEAVE_PARTY", {});
+    a.disconnect();
+    b.disconnect();
+    await wait(80);
+    assert.deepEqual(sent.map((m) => m.token), ["bbb"]);
+    await h.emitWithAck("END_PARTY", { partyId: id });
+    await wait(20);
+    assert.deepEqual(sent.map((m) => m.token), ["bbb", "bbb"]);
+    assert.match(sent[1].title, /wrap/);
+  }));
+
+test("a crew: save it, others choose to join, one tap calls them all in", () =>
+  pushes(async ({ client, enter, sent, people }) => {
+    const h = await client(), g = await client(), o = await client();
+    for (const [s, n] of [[h, "host"], [g, "guest"], [o, "other"]]) await s.emitWithAck("HELLO", { userId: uuid(n), token: n });
+    const { id } = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "Meera" });
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
+    await enter(o, "JOIN_PARTY", { partyId: id, userId: uuid("other"), username: "Ela" });
+    assert.equal((await h.emitWithAck("SAVE_CREW", { partyId: id, name: "Block C" })).ok, true);
+    assert.equal((await g.emitWithAck("SAVE_CREW", { partyId: id, name: "Mine" })).ok, false);
+    assert.equal((await g.emitWithAck("JOIN_CREW", { partyId: id })).ok, true);
+    const mine = await g.emitWithAck("HELLO", { userId: uuid("guest") });
+    assert.deepEqual(mine.crews.map((c) => [c.name, c.members.length, c.live]), [["Block C", 2, id]]);
+    assert.ok(!JSON.stringify(mine).includes("secret"), "no secrets in a crew");
+    assert.deepEqual((await o.emitWithAck("HELLO", { userId: uuid("other") })).crews, [], "nobody is added without asking");
+    await h.emitWithAck("END_PARTY", { partyId: id });
+
+    const crewId = mine.crews[0].id;
+    assert.equal((await o.emitWithAck("CREATE_PARTY", { v: 2, userId: uuid("other"), username: "Ela", crewId })).ok, false);
+    const next = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "Meera", name: "Block C", crewId });
+    await wait(20);
+    assert.deepEqual(sent.map((m) => [m.token, m.code]), [["guest", next.id]]);
+    // Tapping start while it's already on takes you there instead of making a second party.
+    assert.equal((await enter(g, "CREATE_PARTY", { userId: uuid("guest"), username: "Dev", crewId })).id, next.id);
+    await g.emitWithAck("LEAVE_CREW", { userId: uuid("guest"), crewId });
+    assert.equal((await people.crews.get(crewId)).members.length, 1);
+    await h.emitWithAck("LEAVE_CREW", { userId: uuid("host"), crewId });
+    assert.equal(await people.crews.get(crewId), null);
+  }));
+
+test("a friend counts once, after a song together", () =>
+  withServer(async ({ client, enter, store }) => {
+    const h = await client(), g = await client();
+    await h.emitWithAck("HELLO", { userId: uuid("host") });
+    const party = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "H" });
+    await g.emitWithAck("HELLO", { userId: uuid("guest") });
+    await enter(g, "JOIN_PARTY", { partyId: party.id, userId: uuid("guest"), username: "G", from: party.you });
+    await h.emitWithAck("ADD_TRACK", { partyId: party.id, track: { url: YT, title: "one" } });
+    const listen = async () => {
+      await h.emitWithAck("PLAY", { partyId: party.id });
+      store.get(party.id).startedAt -= 20000;
+      await h.emitWithAck("CHANGE_INDEX", { partyId: party.id, newIndex: 0 });
+    };
+    assert.equal((await h.emitWithAck("HELLO", { userId: uuid("host") })).progress.friends, 0);
+    const told = once(h, "PROGRESS");
+    await listen();
+    assert.equal((await told).weeks, 1);
+    await listen();
+    await wait(30);
+    const { progress } = await h.emitWithAck("HELLO", { userId: uuid("host") });
+    assert.deepEqual(progress, { friends: 1, weeks: 1, best: 1, thisWeek: true });
+  }));
+
+test("streaks go up week by week, and a missed week starts over", async () => {
+  const { People } = require("../src/people");
+  const people = new People();
+  const WEEK = 7 * 24 * 3600 * 1000, start = Date.UTC(2026, 11, 7);
+  const { uid } = await people.hello(uuid("me"));
+  for (const w of [0, 0, 1, 2]) await people.credit(uid, start + w * WEEK);
+  let p = await people.hello(uuid("me"));
+  assert.equal(people.progress(p, start + 3 * WEEK).weeks, 3);
+  assert.equal(people.progress(p, start + 4 * WEEK).weeks, 0);
+  await people.credit(uid, start + 5 * WEEK);
+  assert.deepEqual([p.weeks, p.best], [1, 3]);
+});

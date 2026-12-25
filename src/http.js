@@ -39,10 +39,11 @@ function createApp({ store, youtube }) {
     if (!CODE.test(code)) {
       return res.status(404).send(page("Sync Music", `<h1>That link is broken.</h1><p>Ask for a fresh invite.</p><a href="${config.playStoreUrl}">Get Sync Music</a>`));
     }
-    if (config.webAppUrl) return res.redirect(`${config.webAppUrl}/j/${code}`);
+    const from = /^[0-9a-f]{16}$/.test(req.query.f) ? `?f=${req.query.f}` : "";
+    if (config.webAppUrl) return res.redirect(`${config.webAppUrl}/j/${code}${from}`);
     res.send(
       page("Join the party", `<h1>You're invited.</h1><p>Party code <b>${code}</b></p>
-<a href="intent://join/${code}#Intent;scheme=syncmusic;package=com.eb.sync_music;S.browser_fallback_url=${encodeURIComponent(config.playStoreUrl)};end">Open Sync Music</a>
+<a href="intent://join/${code}${from}#Intent;scheme=syncmusic;package=com.eb.sync_music;S.browser_fallback_url=${encodeURIComponent(config.playStoreUrl)};end">Open Sync Music</a>
 <a href="${config.playStoreUrl}">Get the app</a>`)
     );
   });

@@ -18,6 +18,8 @@ const partyId = z.preprocess(
 );
 const userId = z.string().min(8).max(64).optional().catch(undefined);
 const inParty = z.object({ partyId });
+const uid = z.string().regex(/^[0-9a-f]{16}$/).optional().catch(undefined);
+const crewId = z.string().uuid();
 const id = z.string().min(1).max(64);
 const avatar = (fallback) => text(4, fallback);
 
@@ -39,6 +41,10 @@ const track = z
   });
 
 module.exports = {
+  HELLO: z.object({ userId: z.string().min(8).max(64), token: z.string().max(4096).optional() }),
+  AWAY: inParty.extend({ away: z.boolean() }),
+  SAVE_CREW: inParty.extend({ name: text(40, "The crew") }),
+  LEAVE_CREW: z.object({ userId: z.string().min(8).max(64), crewId }),
   CREATE_PARTY: z.preprocess(
     (v) => v ?? {},
     z.object({
@@ -48,6 +54,7 @@ module.exports = {
       name: text(40, "Music Party"),
       isPublic: z.boolean().catch(false),
       mode: z.enum(["party", "movie"]).catch("party"),
+      crewId: crewId.optional().catch(undefined),
       v: z.number().int().catch(1),
     })
   ),
@@ -58,6 +65,7 @@ module.exports = {
       userId,
       username: text(24, "Guest"),
       avatar: avatar("👤"),
+      from: uid,
       v: z.number().int().catch(1),
     })
   ),
