@@ -65,6 +65,30 @@ test("a guest never sees the host's secret and can't use what they do see", () =
     assert.equal((await g.emitWithAck("PLAY", { partyId: id })).code, "FORBIDDEN");
   }));
 
+test("the host turns on the DJ lights for everyone", () =>
+  withServer(async ({ client, enter }) => {
+    const h = await client(), g = await client();
+    const { id, settings } = await enter(h, "CREATE_PARTY", { userId: "host-secret", username: "H" });
+    assert.equal(settings.lights, false);
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: "guest-secret", username: "G" });
+    assert.equal((await g.emitWithAck("UPDATE_SETTINGS", { partyId: id, settings: { lights: true } })).code, "FORBIDDEN");
+    const patch = once(g, "PARTY_PATCH");
+    await h.emitWithAck("UPDATE_SETTINGS", { partyId: id, settings: { lights: true } });
+    assert.equal((await patch).settings.lights, true);
+  }));
+
+test("every sticker gets through", () =>
+  withServer(async ({ client, enter }) => {
+    const h = await client(), g = await client();
+    const { id } = await enter(h, "CREATE_PARTY", { userId: "host-secret", username: "H" });
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: "guest-secret", username: "G" });
+    for (const emoji of ["🔥", "❤️", "😭", "💀", "🕺", "🗣️", "💯", "🎉", "👀", "🚀", "👏", "👑"]) {
+      const seen = once(g, "REACTION");
+      assert.equal((await h.emitWithAck("SEND_REACTION", { partyId: id, emoji })).ok, true, emoji);
+      assert.equal((await seen).emoji, emoji);
+    }
+  }));
+
 test("outsiders can't post into a party", () =>
   withServer(async ({ client, enter }) => {
     const h = await client(), x = await client();

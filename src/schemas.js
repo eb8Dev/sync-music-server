@@ -78,6 +78,7 @@ module.exports = {
         guestQueueing: z.boolean(),
         voteSkip: z.boolean(),
         fairQueue: z.boolean(),
+        lights: z.boolean(),
         mystery: z.boolean(),
       })
       .partial(),

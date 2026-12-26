@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS = {
   guestQueueing: true,
   voteSkip: true,
   fairQueue: false,
+  lights: false, // the DJ lights around the room
   mystery: false,
 };
 const MYSTERY_NAME = "🕵️ Mystery DJ";
