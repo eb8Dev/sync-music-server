@@ -44,6 +44,7 @@ module.exports = {
   HELLO: z.object({ userId: z.string().min(8).max(64), token: z.string().max(4096).optional() }),
   AWAY: inParty.extend({ away: z.boolean() }),
   SAVE_CREW: inParty.extend({ name: text(40, "The crew") }),
+  INVITE: inParty.extend({ uid: z.string().regex(/^[0-9a-f]{16}$/, "Pick someone to invite") }),
   LEAVE_CREW: z.object({ userId: z.string().min(8).max(64), crewId }),
   CREATE_PARTY: z.preprocess(
     (v) => v ?? {},

@@ -26,6 +26,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
 
   const connectsByIp = new KeyedLimiter({ burst: 40, perSecond: 1 });
   const createsByIp = new KeyedLimiter({ burst: 10, perSecond: 1 / 30 });
+  const invites = new KeyedLimiter({ burst: 1, perSecond: 1000 / limits.inviteEveryMs }); // by who calls whom
   const missesByIp = new KeyedLimiter({ burst: 15, perSecond: 1 / 10 }); // stops code guessing
 
   // Render's proxy appends the real client address, so only the last entry can be trusted.
@@ -532,6 +533,22 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       party.crew = { id: crew.id, name: crew.name, members: crew.members.map((m) => m.uid) };
       publish(party, "crew");
     });
+    command("INVITE", { schema: schemas.INVITE, bucket: "session" }, async ({ party, member, data: { uid } }) => {
+      if (party.present.some((m) => m.uid === uid)) throw new AppError("DUPLICATE", "They're already here.");
+      if (party.isKept(uid)) throw new AppError("FORBIDDEN", "The host removed them from this party.");
+      const p = await people.crewmate(member.userId, uid);
+      if (!p?.token) throw new AppError("UNREACHABLE", "Their notifications are off. Send them the link instead.");
+      if (!invites.take(`${member.uid}>${uid}`)) throw new AppError("RATE_LIMITED", "You just called them. Give it 10 minutes.");
+      const song = party.isPlaying && party.current;
+      send(uid, {
+        token: p.token,
+        title: `${member.username} wants you in the party`,
+        body: song ? `On now: ${song.title}. Tap to get in.` : "Tap to get in.",
+        tag: `party-${party.id}`,
+        channel: "crew",
+        code: party.id,
+      });
+    });
     command("LEAVE_CREW", { schema: schemas.LEAVE_CREW, bucket: "session", role: "any" }, async ({ data }) => {
       await people.leaveCrew(data.userId, data.crewId);
       const party = livePartyOf(data.crewId);
@@ -568,7 +585,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       }
       if (now - Math.max(party.lastActiveAt, party.startsAt || 0) > limits.partyIdleMs) endParty(party, "This party went quiet, so we closed it.");
     }
-    for (const limiter of [connectsByIp, createsByIp, missesByIp]) limiter.sweep(now);
+    for (const limiter of [connectsByIp, createsByIp, missesByIp, invites]) limiter.sweep(now);
   }, 5000);
   heartbeat.unref();
   io.engine.on("close", () => clearInterval(heartbeat));

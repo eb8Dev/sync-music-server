@@ -41,6 +41,7 @@ module.exports = {
     maxCrewSize: 50,
     maxCrewsPerPerson: 20,
     crewCallEveryMs: 10 * 60 * 1000,
+    inviteEveryMs: 10 * 60 * 1000,
     awayPushDelayMs: 5000,
     awayPushForMs: 3 * 60 * 60 * 1000,
   },

@@ -22,7 +22,7 @@ Copy `.env.example` for the settings. Without Firebase credentials, parties live
 | `src/forward.js` | The relay on the old address. |
 | `src/http.js` | Invite pages, party previews, YouTube search and lookup. |
 | `src/people.js` | Between parties: crews, weekly streaks, friends brought. Saved under public ids. |
-| `src/push.js` | Notifications, for people who closed the app during a party and for crews. |
+| `src/push.js` | Notifications, for people who closed the app during a party, for crews, and for one person called in by a crewmate. |
 | `src/store.js` | Live parties, saved to Firestore in batches. |
 
 The February 2026 Android app speaks an older protocol. `test/server.test.js` covers it; keep that test green until those installs are gone.

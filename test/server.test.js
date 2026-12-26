@@ -45,7 +45,7 @@ test("garbage input never takes the server down", () =>
       { partyId: id, message: 5 }, { partyId: id, position: "NaN" }, { partyId: id, newIndex: -1 }, { partyId: id, settings: { evil: 1, guestControls: "yes" } }];
     const events = ["CREATE_PARTY", "JOIN_PARTY", "RECONNECT_AS_HOST", "UPDATE_SETTINGS", "KICK_USER", "CHANGE_THEME", "CHANGE_INDEX", "ADD_TRACK",
       "REMOVE_TRACK", "UPVOTE_TRACK", "PLAY_NEXT", "VOTE_SKIP", "PLAY", "PAUSE", "SEEK", "TRACK_ENDED", "SEND_REACTION", "SEND_MESSAGE", "GUESS",
-      "SUBMIT_TICKET", "PING", "RESYNC", "COUNTDOWN", "LEAVE_PARTY", "GET_PUBLIC_PARTIES"];
+      "SUBMIT_TICKET", "PING", "RESYNC", "COUNTDOWN", "LEAVE_PARTY", "GET_PUBLIC_PARTIES", "INVITE"];
     const attacker = await client();
     for (const e of events) for (const j of junk) { attacker.emit(e, j); s.emit(e, j); }
     await wait(300);
@@ -277,6 +277,47 @@ test("a crew: save it, others choose to join, one tap calls them all in", () =>
     assert.equal((await people.crews.get(crewId)).members.length, 1);
     await h.emitWithAck("LEAVE_CREW", { userId: uuid("host"), crewId });
     assert.equal(await people.crews.get(crewId), null);
+  }));
+
+test("calling one person in: only crewmates, only when they're out, and not over and over", () =>
+  pushes(async ({ client, enter, sent }) => {
+    const h = await client(), g = await client(), o = await client(), q = await client();
+    for (const [s, n] of [[h, "host"], [g, "guest"], [o, "other"]]) await s.emitWithAck("HELLO", { userId: uuid(n), token: n });
+    await q.emitWithAck("HELLO", { userId: uuid("quiet"), token: "" });
+    const party = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "Meera" });
+    const { id } = party;
+    const guest = await enter(g, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "Dev" });
+    const other = await enter(o, "JOIN_PARTY", { partyId: id, userId: uuid("other"), username: "Ela" });
+    const quiet = await enter(q, "JOIN_PARTY", { partyId: id, userId: uuid("quiet"), username: "Quinn" });
+    await h.emitWithAck("SAVE_CREW", { partyId: id, name: "Block C" });
+    await g.emitWithAck("JOIN_CREW", { partyId: id });
+    await q.emitWithAck("JOIN_CREW", { partyId: id });
+    const call = async (s, uid) => (await s.emitWithAck("INVITE", { partyId: id, uid })).code || "ok";
+
+    assert.equal(await call(h, guest.you), "DUPLICATE", "they're in the room");
+    for (const s of [g, o, q]) await s.emitWithAck("LEAVE_PARTY", {});
+    assert.equal(await call(h, other.you), "NOT_FOUND", "not in a crew together");
+    assert.equal(await call(h, quiet.you), "UNREACHABLE");
+    assert.equal(await call(g, party.you), "NOT_IN_PARTY");
+    assert.equal(await call(h, "nonsense"), "BAD_INPUT");
+    assert.equal(await call(h, guest.you), "ok");
+    assert.equal(await call(h, guest.you), "RATE_LIMITED");
+    await wait(20);
+    const calls = sent.filter((m) => m.channel === "crew");
+    assert.deepEqual(calls.map((m) => [m.token, m.title, m.code]), [["guest", "Meera wants you in the party", id]]);
+  }));
+
+test("nobody can call back someone the host removed", () =>
+  pushes(async ({ client, enter, sent }) => {
+    const h = await client(), g = await client();
+    for (const [s, n] of [[h, "host"], [g, "guest"]]) await s.emitWithAck("HELLO", { userId: uuid(n), token: n });
+    const { id } = await enter(h, "CREATE_PARTY", { userId: uuid("host"), username: "H" });
+    const guest = await enter(g, "JOIN_PARTY", { partyId: id, userId: uuid("guest"), username: "G" });
+    await h.emitWithAck("SAVE_CREW", { partyId: id, name: "Block C" });
+    await g.emitWithAck("JOIN_CREW", { partyId: id });
+    await h.emitWithAck("KICK_USER", { partyId: id, targetId: guest.members.find((m) => m.userId === guest.you).id });
+    assert.equal((await h.emitWithAck("INVITE", { partyId: id, uid: guest.you })).code, "FORBIDDEN");
+    assert.deepEqual(sent.filter((m) => m.channel === "crew"), []);
   }));
 
 test("a friend counts once, after a song together", () =>

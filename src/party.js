@@ -110,6 +110,11 @@ class Party {
     }
   }
 
+  /** Whether the host removed this person and they can't come back yet. */
+  isKept(uid, now = Date.now()) {
+    return Object.entries(this.kicks).some(([id, k]) => publicId(id) === uid && (k.count >= limits.kicksUntilBan || k.until > now));
+  }
+
   /** Adds a member. Returns old socket ids of the same person, which this connection replaces. */
   join(socketId, { userId, username, avatar }) {
     const replaced = [];

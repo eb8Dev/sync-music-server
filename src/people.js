@@ -176,6 +176,13 @@ class People {
     return crew;
   }
 
+  /** Someone's profile, for a person who shares a crew with them. Nobody else can call them. */
+  async crewmate(userId, uid) {
+    const crews = await this.crewsOf(await this.hello(userId));
+    if (!crews.some((c) => c.members.some((m) => m.uid === uid))) throw new AppError("NOT_FOUND", "You can only call in people from your crews.");
+    return this.profiles.get(uid);
+  }
+
   /** Push addresses for everyone in the crew but one. Empty when they were called a moment ago. */
   async call(crew, exceptUid, now = Date.now()) {
     if (now - crew.calledAt < limits.crewCallEveryMs) return [];
