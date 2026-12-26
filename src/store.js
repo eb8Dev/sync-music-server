@@ -6,7 +6,8 @@ const FLUSH_MS = 5000;
 
 /** Live parties in memory, written to Firestore in batches rather than on every tap. */
 class PartyStore {
-  constructor(collection = null) {
+  constructor(collection = null, events = null) {
+    this.events = events;
     this.collection = collection;
     this.parties = new Map();
     this.dirty = new Set();
@@ -22,7 +23,7 @@ class PartyStore {
     if (mine.length >= limits.maxPartiesPerUser) {
       const idle = mine.filter((p) => p.members.size === 0).sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
       if (!idle) throw new AppError("TOO_MANY", "End one of your other parties first.");
-      this.remove(idle.id);
+      this.remove(idle.id, "replaced");
     }
     let id;
     do id = newCode(); while (this.parties.has(id));
@@ -37,7 +38,9 @@ class PartyStore {
     this.dirty.add(party.id);
   }
 
-  remove(id) {
+  remove(id, how = "ended") {
+    const party = this.parties.get(id);
+    if (party) this.events?.partyOver(party, how);
     this.parties.delete(id);
     this.dirty.delete(id);
     this.collection?.doc(id).delete().catch((e) => console.error(`delete ${id} failed: ${e.message}`));
@@ -69,7 +72,10 @@ class PartyStore {
     const snapshot = await this.collection.get();
     snapshot.forEach((doc) => {
       const data = doc.data();
-      if (Date.now() - Math.max(data.lastActiveAt || 0, data.startsAt || 0) > limits.partyIdleMs) return void doc.ref.delete().catch(() => {});
+      if (Date.now() - Math.max(data.lastActiveAt || 0, data.startsAt || 0) > limits.partyIdleMs) {
+        this.events?.partyOver(Party.restore(data), "idle");
+        return void doc.ref.delete().catch(() => {});
+      }
       if (!this.parties.has(data.id)) this.parties.set(data.id, Party.restore(data));
     });
     return this.parties.size;

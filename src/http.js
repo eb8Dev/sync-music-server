@@ -5,6 +5,8 @@ const config = require("./config");
 const { AppError } = require("./errors");
 const { relayKey } = require("./forward");
 const { parseVideoId } = require("./videoId");
+const schemas = require("./schemas");
+const { publicId } = require("./party");
 
 const STATUS = { PARTY_NOT_FOUND: 404, UNPLAYABLE: 422, BAD_INPUT: 400, SEARCH_LIMIT: 429, SEARCH_OFF: 503 };
 const CODE = /^[A-Z0-9]{6}$/;
@@ -17,7 +19,7 @@ h1{font-size:44px;line-height:1;margin:0;max-width:11ch}p{margin:0 0 16px;color:
 b{letter-spacing:.12em;color:#ffb627}a{display:block;text-align:center;padding:17px 24px;border-radius:99px;font-weight:700;text-decoration:none;background:#ffb627;color:#150a26}
 a+a{background:none;color:#f7f2ff;box-shadow:inset 0 0 0 2px #4a2f74}</style></head><body>${body}</body></html>`;
 
-function createApp({ store, youtube }) {
+function createApp({ store, youtube, events }) {
   const app = express();
   const relay = relayKey(config.relaySecret);
   app.set("trust proxy", 1);
@@ -71,18 +73,41 @@ function createApp({ store, youtube }) {
 
   api.get("/parties/:code", limit(30), (req, res) => {
     const party = store.get(req.params.code.toUpperCase());
+    events?.log("link_opened", { party: party?.id, found: !!party });
     if (!party) throw new AppError("PARTY_NOT_FOUND", "That party is over, or the code is off.");
     res.json(store.preview(party));
   });
   api.get("/search", limit(20), async (req, res) => {
     const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
     if (q.length < 2 || q.length > 100) throw new AppError("BAD_INPUT", "Search for 2 to 100 characters.");
-    res.set("Cache-Control", "public, max-age=3600").json({ results: await youtube.search(q) });
+    try {
+      const results = await youtube.search(q);
+      events?.log("search", { found: results.length }); // never what they typed
+      res.set("Cache-Control", "public, max-age=3600").json({ results });
+    } catch (e) {
+      events?.log("search", { error: e.code || "INTERNAL" });
+      throw e;
+    }
   });
   api.get("/videos", limit(30), async (req, res) => {
     const id = parseVideoId(req.query.url);
     if (!id) throw new AppError("BAD_INPUT", "That isn't a YouTube link.");
     res.set("Cache-Control", "public, max-age=3600").json(await youtube.video(id));
+  });
+  // The web site's own events. Sent as plain text, so a closing page can still get them out.
+  api.post("/events", limit(30), express.text({ type: () => true, limit: "24kb" }), (req, res) => {
+    let json = null;
+    try {
+      json = JSON.parse(req.body);
+    } catch {
+      // Falls through to the answer below.
+    }
+    const parsed = schemas.TRACK.safeParse(json);
+    if (!parsed.success) throw new AppError("BAD_INPUT", "Those events don't look right.");
+    const { userId, app: client = "web", events: list } = parsed.data;
+    const now = Date.now();
+    for (const { name, ago, props } of list) events?.log(`app_${name}`, { ...props, uid: publicId(userId), client }, now - ago);
+    res.status(204).end();
   });
   app.use("/api/v1", api);
 

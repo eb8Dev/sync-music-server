@@ -18,7 +18,26 @@ const LEGACY_COUNTDOWN = "##COUNTDOWN##";
  *  client sends RESYNC.
  *  v1 is the app released in February 2026. It gets one event per field and plain ERROR strings.
  */
-function attachRealtime(httpServer, store, { db = null, people, push, trustProxy = true } = {}) {
+/** What we keep of each command. Only what is listed: never names, chat text or party names. */
+const KEEP = {
+  CREATE_PARTY: (d) => ({ mode: d.mode, public: d.isPublic, crew: !!d.crewId, avatar: d.avatar, v: d.v }),
+  JOIN_PARTY: (d) => ({ from: d.from, avatar: d.avatar, v: d.v }),
+  RECONNECT_AS_HOST: (d) => ({ v: d.v }),
+  HELLO: (d) => ({ push: d.token === undefined ? undefined : !!d.token }),
+  UPDATE_SETTINGS: (d) => d.settings,
+  CHANGE_THEME: (d) => ({ theme: d.themeIndex }),
+  SCHEDULE: (d) => ({ inMs: d.at === null ? undefined : d.at - Date.now(), off: d.at === null || undefined }),
+  ADD_TRACK: (d) => ({ video: d.track.videoId, durationMs: d.track.durationMs }),
+  SEND_REACTION: (d) => ({ emoji: d.emoji }),
+  SEND_MESSAGE: (d) => ({ length: d.message.length }),
+  INVITE: (d) => ({ to: d.uid }),
+  AWAY: (d) => ({ away: d.away }),
+  SUBMIT_TICKET: (d) => ({ category: d.category }),
+};
+/** Sent by every phone for the same moment, or just housekeeping. Songs get their own "song" event. */
+const SKIP = new Set(["TRACK_ENDED", "RESYNC", "TRACK", "GET_PUBLIC_PARTIES"]);
+
+function attachRealtime(httpServer, store, { db = null, people, push, events = null, trustProxy = true } = {}) {
   const io = new Server(httpServer, {
     cors: { origin: config.webOrigins.length ? config.webOrigins : "*" },
     maxHttpBufferSize: limits.payloadBytes,
@@ -41,6 +60,17 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
   io.use((socket, next) =>
     connectsByIp.take(ipOf(socket)) ? next() : next(new Error("Too many connections. Try again in a minute."))
   );
+
+  // Apps since 2.2 say what they are. Older ones are told apart by how they connect: only browsers send an origin.
+  const clientOf = (socket) => socket.data.app || (socket.handshake.headers.origin ? "web" : "app");
+
+  /** Every song that stops, however it stopped, with how long it played and for how many. */
+  function songOver(party, how) {
+    const track = party.current;
+    const playedMs = track ? Math.round(party.positionMs()) : 0;
+    if (!track || playedMs < 1000) return;
+    events?.log("song", { party: party.id, video: track.videoId, how, playedMs, durationMs: track.durationMs, listeners: party.present.length, by: track.addedByUid, votes: track.voters?.length });
+  }
 
   // ---- Sending state ----
   const v1 = (id) => `${id}:v1`;
@@ -162,7 +192,8 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     })().catch((e) => console.error("progress failed:", e.message));
   }
 
-  function endParty(party, message) {
+  function endParty(party, message, how = "ended") {
+    songOver(party, how);
     countSong(party);
     const recap = party.recap();
     for (const [uid, { token }] of party.away) {
@@ -174,7 +205,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     clearTimeout(party.countdown);
     toAll(party).emit("PARTY_ENDED", { message, recap });
     io.in([v1(party.id), v2(party.id)]).socketsLeave([v1(party.id), v2(party.id)]);
-    store.remove(party.id);
+    store.remove(party.id, how);
   }
 
   function reveal(party, result) {
@@ -236,6 +267,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       old.emit("REPLACED");
     }
     socket.data.partyId = party.id;
+    socket.data.since = Date.now();
     socket.data.v = input.v >= 2 ? 2 : 1;
     socket.leave(v1(party.id));
     socket.leave(v2(party.id));
@@ -262,6 +294,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     }
     const member = party?.leave(socket.id);
     if (!member) return;
+    events?.log("left", { party: partyId, uid: member.uid, client: clientOf(socket), stayedMs: Date.now() - socket.data.since, dropped, people: party.present.length });
     if (dropped && !party.away.has(member.uid)) stepAway(party, member.uid);
     else if (!dropped) party.away.delete(member.uid);
     publish(party, "members", "votes");
@@ -272,6 +305,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
   }
 
   function skipByVote(party) {
+    songOver(party, "voted_off");
     countSong(party);
     const result = party.advance();
     publish(party, "queue", "playback", "votes");
@@ -298,15 +332,19 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     function command(event, { schema, bucket, role = "member", quiet = false }, run) {
       socket.on(event, async (...args) => {
         const ack = typeof args.at(-1) === "function" ? args.pop() : null;
+        let data, party, member;
+        const track = (error) => {
+          if (!events || SKIP.has(event) || error === "RATE_LIMITED") return;
+          const uid = member?.uid || (data?.userId && publicId(data.userId));
+          events.log(event.toLowerCase(), { ...(data && KEEP[event]?.(data)), uid, party: party?.id || socket.data.partyId, client: clientOf(socket), error });
+        };
         try {
           if (!buckets[bucket].take()) throw new AppError("RATE_LIMITED", "Slow down a sec.");
-          let data;
           if (schema) {
             const parsed = schema.safeParse(args[0]);
             if (!parsed.success) throw new AppError("BAD_INPUT", parsed.error.issues[0].message);
             data = parsed.data;
           }
-          let party, member;
           if (role !== "any") {
             party = findParty(socket, data.partyId);
             member = party.members.get(socket.id);
@@ -318,11 +356,13 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
             }
           }
           const result = await run({ party, member, data });
+          track();
           ack?.({ ok: true, ...result });
         } catch (e) {
           const known = e instanceof AppError;
           if (!known) console.error(`${event} failed:`, e);
           const code = known ? e.code : "INTERNAL";
+          track(code);
           const message = known ? e.message : "Something broke on our side. Try again.";
           if (ack) ack({ ok: false, code, message });
           else if (!quiet) socket.emit(event === "SUBMIT_TICKET" ? "TICKET_ERROR" : "ERROR", message);
@@ -430,13 +470,17 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
     });
     command("CHANGE_INDEX", { schema: schemas.CHANGE_INDEX, bucket: "control", role: "control" }, ({ party, data }) => {
       cancelCountdown(party);
-      if (data.newIndex < party.queue.length) countSong(party);
+      if (data.newIndex < party.queue.length) {
+        songOver(party, "skipped");
+        countSong(party);
+      }
       const result = party.goTo(data.newIndex);
       publish(party, "queue", "playback", "votes");
       reveal(party, result);
     });
     command("TRACK_ENDED", { schema: schemas.TRACK_ENDED, bucket: "control", quiet: true }, ({ party, member, data }) => {
       if (!party.acceptsEnd(member, data.trackId)) return;
+      songOver(party, data.failed ? "cannot_play" : "finished");
       if (!data.failed) countSong(party);
       const result = party.advance();
       publish(party, "queue", "playback", "votes");
@@ -453,6 +497,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       publish(party, "queue", ...(resumes ? ["playback"] : []));
     });
     command("REMOVE_TRACK", { schema: schemas.TRACK_REF, bucket: "queue" }, ({ party, member, data }) => {
+      if (party.current?.id === data.trackId) songOver(party, "removed");
       party.removeTrack(data.trackId, member);
       publish(party, "queue", "playback", "votes");
     });
@@ -498,12 +543,20 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
 
     // ---- You, between parties ----
     command("HELLO", { schema: schemas.HELLO, bucket: "read", role: "any" }, async ({ data }) => {
+      if (data.app) socket.data.app = data.app;
       const p = await people.hello(data.userId, data.token);
       const crews = await people.crewsOf(p);
       return {
         progress: people.progress(p),
         crews: crews.map((c) => ({ id: c.id, name: c.name, members: c.members, live: livePartyOf(c.id)?.id || null })),
       };
+    });
+    // Things only the app itself sees, like opening a screen or sharing the recap.
+    command("TRACK", { schema: schemas.TRACK, bucket: "read", role: "any", quiet: true }, ({ data }) => {
+      if (data.app) socket.data.app = data.app;
+      const uid = publicId(data.userId);
+      const now = Date.now();
+      for (const { name, ago, props } of data.events) events?.log(`app_${name}`, { ...props, uid, party: props?.party ?? socket.data.partyId, client: clientOf(socket) }, now - ago);
     });
     command("AWAY", { schema: schemas.AWAY, bucket: "read" }, ({ party, member, data }) => {
       if (!!member.away === data.away) return;
@@ -583,7 +636,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, trustProxy
       if (party.isPlaying && party.members.size) {
         toAll(party).volatile.emit("SYNC", { ...party.playback(now), trackId: party.current?.id });
       }
-      if (now - Math.max(party.lastActiveAt, party.startsAt || 0) > limits.partyIdleMs) endParty(party, "This party went quiet, so we closed it.");
+      if (now - Math.max(party.lastActiveAt, party.startsAt || 0) > limits.partyIdleMs) endParty(party, "This party went quiet, so we closed it.", "idle");
     }
     for (const limiter of [connectsByIp, createsByIp, missesByIp, invites]) limiter.sweep(now);
   }, 5000);

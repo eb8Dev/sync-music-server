@@ -22,6 +22,7 @@ Copy `.env.example` for the settings. Without Firebase credentials, parties live
 | `src/forward.js` | The relay on the old address. |
 | `src/http.js` | Invite pages, party previews, YouTube search and lookup. |
 | `src/people.js` | Between parties: crews, weekly streaks, friends brought. Saved under public ids. |
+| `src/events.js` | What happens, for our statistics: `events` in batches and one line per finished party in `party_history`. Read it with `node scripts/stats.js 7`. |
 | `src/push.js` | Notifications, for people who closed the app during a party, for crews, and for one person called in by a crewmate. |
 | `src/store.js` | Live parties, saved to Firestore in batches. |
 

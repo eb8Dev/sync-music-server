@@ -40,8 +40,18 @@ const track = z
     return { ...t, videoId };
   });
 
+/** Which app this is: "android 2.2.0+23" or "web". */
+const app = z.string().max(40).regex(/^[\w .+-]*$/).optional().catch(undefined);
+const event = z.object({
+  name: z.string().regex(/^[a-z0-9_]{1,40}$/),
+  // Kept on the phone while it was offline, so it can be a while ago.
+  ago: z.number().int().min(0).max(60 * 24 * 60 * 60 * 1000).catch(0),
+  props: z.record(z.string().regex(/^[a-z][A-Za-z0-9_]{0,24}$/), z.union([z.string().max(60), z.number(), z.boolean()])).optional().catch(undefined),
+});
+
 module.exports = {
-  HELLO: z.object({ userId: z.string().min(8).max(64), token: z.string().max(4096).optional() }),
+  HELLO: z.object({ userId: z.string().min(8).max(64), token: z.string().max(4096).optional(), app }),
+  TRACK: z.object({ userId: z.string().min(8).max(64), app, events: z.array(event).min(1).max(50) }),
   AWAY: inParty.extend({ away: z.boolean() }),
   SAVE_CREW: inParty.extend({ name: text(40, "The crew") }),
   INVITE: inParty.extend({ uid: z.string().regex(/^[0-9a-f]{16}$/, "Pick someone to invite") }),
