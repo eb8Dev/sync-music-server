@@ -81,7 +81,7 @@ function createApp({ store, youtube, events, stats }) {
     const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
     if (q.length < 2 || q.length > 100) throw new AppError("BAD_INPUT", "Search for 2 to 100 characters.");
     try {
-      const results = await youtube.search(q);
+      const results = await youtube.search(q, { movie: req.query.for === "movie" });
       events?.log("search", { found: results.length }); // never what they typed
       res.set("Cache-Control", "public, max-age=3600").json({ results });
     } catch (e) {

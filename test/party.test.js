@@ -197,28 +197,32 @@ test("search shares one request, caches it and respects the daily cap", async ()
   await assert.rejects(yt.search("other"), { code: "SEARCH_LIMIT" });
 });
 
-test("clips stay out of search, music comes first, and it looks again when only clips turn up", async () => {
+test("search finds songs, leaves clips out, and widens only when there is little music", async () => {
   const vid = (n) => String(n).repeat(11);
   const all = {
-    1: ["bangles set", "PT6S", "22"], 2: ["my day #shorts", "PT2M50S", "22"], 3: ["a vlog", "PT9M", "22"],
-    4: ["Bangles, full song", "PT4M", "10"], 5: ["a short song", "PT1M40S", "10"], 6: ["#YoutubeShorts dance", "PT1M10S", "10"], 7: ["hour of hits", "PT1H", "10"],
+    1: ["bangles set", "PT6S"], 2: ["my day #shorts", "PT2M50S"], 3: ["a trailer", "PT2M"], 4: ["Bangles, full song", "PT4M"],
+    5: ["a short song", "PT1M40S"], 6: ["#YoutubeShorts dance", "PT1M10S"], 7: ["hour of hits", "PT1H"], 8: ["another song", "PT3M"],
   };
   const calls = [];
-  const yt = (general) => createYouTube({
+  const yt = (music) => createYouTube({
     apiKey: "k",
     fetchImpl: async (url) => {
-      const u = new URL(url);
-      if (u.pathname.endsWith("/search")) calls.push(u.searchParams.get("videoCategoryId"));
-      const ids = u.pathname.endsWith("/search") ? (u.searchParams.has("videoCategoryId") ? [4, 5, 6] : general) : u.searchParams.get("id").split(",").map((i) => i[0]);
-      return { ok: true, json: async () => ({ items: ids.map((n) => u.pathname.endsWith("/search")
+      const u = new URL(url), isSearch = u.pathname.endsWith("/search");
+      if (isSearch) calls.push(u.searchParams.get("videoCategoryId"));
+      const ids = isSearch ? (u.searchParams.has("videoCategoryId") ? music : [1, 2, 3, 4]) : u.searchParams.get("id").split(",").map((i) => i[0]);
+      return { ok: true, json: async () => ({ items: ids.map((n) => isSearch
         ? { id: { videoId: vid(n) }, snippet: { title: all[n][0], channelTitle: "c" } }
-        : { id: vid(n), contentDetails: { duration: all[n][1] }, snippet: { categoryId: all[n][2] } }) }) };
+        : { id: vid(n), contentDetails: { duration: all[n][1] } }) }) };
     },
   });
-  assert.deepEqual((await yt([1, 2, 3, 4, 5, 7]).search("bangles")).map((r) => r.videoId[0]), ["4", "5", "7", "3"]);
-  assert.deepEqual(calls, [null], "one paid search is enough");
-  assert.deepEqual((await yt([1, 2, 3]).search("bangles")).map((r) => r.videoId[0]), ["4", "5", "3"]);
-  assert.deepEqual(calls, [null, null, "10"]);
+  const ids = (r) => r.map((v) => v.videoId[0]).join("");
+  assert.equal(ids(await yt([4, 5, 6, 7, 8]).search("bangles")), "4578");
+  assert.deepEqual(calls.splice(0), ["10"], "one paid search is enough");
+  assert.equal(ids(await yt([4, 6]).search("bangles")), "43");
+  assert.deepEqual(calls.splice(0), ["10", null]);
+  const one = yt([4, 5, 7, 8]);
+  assert.equal(ids(await one.search("bangles", { movie: true })), "34");
+  assert.equal(ids(await one.search("bangles")), "4578", "the two kinds are kept apart");
 });
 
 test("live streams stay out of search and can't be pasted either", async () => {

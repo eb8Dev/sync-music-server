@@ -56,7 +56,7 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
     spent += 1;
   }
 
-  /** One page of results with their length and whether they're music. YouTube charges the same for 50 as for 5. */
+  /** One page of results with their length. YouTube charges the same for 50 as for 5. */
   async function find(q, extra = {}) {
     spend();
     const found = await api("search", {
@@ -65,7 +65,7 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
     // A live stream has no shared position, so it can never be in sync.
     const items = found.items.filter((i) => !isLive(i));
     const ids = items.map((i) => i.id.videoId);
-    const details = ids.length ? await api("videos", { part: "contentDetails,snippet", id: ids.join(",") }) : { items: [] };
+    const details = ids.length ? await api("videos", { part: "contentDetails", id: ids.join(",") }) : { items: [] };
     const more = new Map(details.items.map((i) => [i.id, i]));
     return items
       .map((i) => {
@@ -75,21 +75,20 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
           title: unescape(i.snippet.title),
           artist: unescape(i.snippet.channelTitle),
           durationMs: isoToMs(d?.contentDetails?.duration),
-          music: d?.snippet?.categoryId === MUSIC,
         };
       })
       .filter((v) => !isClip(v));
   }
 
-  async function runSearch(q) {
-    let found = await find(q);
-    if (found.length < 4) {
-      // Mostly clips. Look again among music only, and settle for what we have if that fails.
-      const music = await find(q, { videoCategoryId: MUSIC }).catch(() => []);
-      found = [...found, ...music.filter((m) => !found.some((f) => f.videoId === m.videoId))];
+  /** Songs, from YouTube's Music category. A movie party wants trailers and clips too, so it gets everything. */
+  async function runSearch(q, movie) {
+    let found = await find(q, movie ? {} : { videoCategoryId: MUSIC });
+    if (!movie && found.length < 4) {
+      // Hardly any music by that name. Widen it, and settle for what we have if that fails.
+      const rest = await find(q).catch(() => []);
+      found = [...found, ...rest.filter((m) => !found.some((f) => f.videoId === m.videoId))];
     }
-    const ordered = [...found.filter((v) => v.music), ...found.filter((v) => !v.music)];
-    return ordered.slice(0, 12).map(({ music, ...v }) => v);
+    return found.slice(0, 12);
   }
 
   return {
@@ -97,17 +96,18 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
     /** Paid searches today, since this server started. */
     usage: () => ({ used: day === quotaDay() ? spent : 0, limit: dailySearches }),
 
-    async search(query) {
+    async search(query, { movie = false } = {}) {
       const q = query.toLowerCase().replace(/\s+/g, " ").trim();
       if (!apiKey) throw new AppError("SEARCH_OFF", "Search isn't available here. Paste a YouTube link instead.");
-      const hit = searches.get(q);
+      const key = `${movie ? "movie" : "music"} ${q}`;
+      const hit = searches.get(key);
       if (hit) return hit;
       // People typing the same thing at once share one paid request.
-      if (!pending.has(q)) {
-        pending.set(q, runSearch(q).then((r) => (searches.set(q, r), r)).finally(() => pending.delete(q)));
+      if (!pending.has(key)) {
+        pending.set(key, runSearch(q, movie).then((r) => (searches.set(key, r), r)).finally(() => pending.delete(key)));
       }
       try {
-        return await pending.get(q);
+        return await pending.get(key);
       } catch (e) {
         if (e instanceof AppError) throw e;
         console.error("search failed:", e.message);
