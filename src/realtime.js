@@ -112,6 +112,35 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
 
   const info = (party, message) => toAll(party).emit("INFO", message);
 
+  // ---- Who did what, as small lines in the chat ----
+  /** Video titles run long: "Song | Film | Singer | Label" becomes “Song”. */
+  const nameOf = (track) => {
+    const short = track.title.split(/\s+[|•]+\s+/)[0].trim() || track.title;
+    const letters = Array.from(short);
+    return `“${letters.length > 48 ? `${letters.slice(0, 47).join("").trim()}…` : short}”`;
+  };
+  const clock = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+  const settling = new WeakMap(); // party -> Map(kind -> timer)
+  /** For things people do several times in a row: only where it ends up is worth a line. */
+  function infoOnce(party, kind, message, ms = 900) {
+    const timers = settling.get(party) || settling.set(party, new Map()).get(party);
+    clearTimeout(timers.get(kind));
+    const timer = setTimeout(() => {
+      timers.delete(kind);
+      if (store.get(party.id) === party) info(party, message);
+    }, ms);
+    timer.unref();
+    timers.set(kind, timer);
+  }
+  const SWITCHES = {
+    lights: (on) => (on ? "turned on the DJ lights" : "turned off the DJ lights"),
+    mystery: (on) => (on ? "turned on Mystery DJ" : "turned off Mystery DJ"),
+    fairQueue: (on) => (on ? "turned on Pass the aux: one song each, in turns" : "turned off Pass the aux"),
+    voteSkip: (on) => (on ? "turned on skip votes" : "turned off skip votes"),
+    guestQueueing: (on) => (on ? "let everyone add songs" : "is picking the songs now"),
+    guestControls: (on) => (on ? "gave everyone the controls" : "took back the controls"),
+  };
+
   function snapshot(party, member) {
     const isHost = party.isHostUser(member.userId);
     return {
@@ -451,9 +480,11 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     );
 
     // ---- Host tools ----
-    command("UPDATE_SETTINGS", { schema: schemas.UPDATE_SETTINGS, bucket: "control", role: "host" }, ({ party, data }) => {
+    command("UPDATE_SETTINGS", { schema: schemas.UPDATE_SETTINGS, bucket: "control", role: "host" }, ({ party, member, data }) => {
+      const before = { ...party.settings };
       party.updateSettings(data.settings);
       publish(party, "settings", "queue", "votes");
+      for (const [key, on] of Object.entries(data.settings)) if (before[key] !== on) infoOnce(party, key, `${member.username} ${SWITCHES[key](on)}`);
     });
     command("CHANGE_THEME", { schema: schemas.CHANGE_THEME, bucket: "control", role: "host" }, ({ party, data }) => {
       party.themeIndex = data.themeIndex;
@@ -474,34 +505,40 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     });
 
     // ---- Playback ----
-    command("SCHEDULE", { schema: schemas.SCHEDULE, bucket: "control", role: "host" }, ({ party, data }) => {
+    command("SCHEDULE", { schema: schemas.SCHEDULE, bucket: "control", role: "host" }, ({ party, member, data }) => {
       cancelCountdown(party);
       party.schedule(data.at);
       arm(party);
       publish(party, "startsAt");
+      infoOnce(party, "time", `${member.username} ${data.at ? "set a time for the music to start" : "called off the start time"}`);
     });
-    command("COUNTDOWN", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
+    command("COUNTDOWN", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party, member }) => {
       if (!party.current) throw new AppError("QUEUE_EMPTY", "Add a song first.");
       if (party.isPlaying || party.countdown) return;
       io.to(v2(party.id)).emit("COUNTDOWN", { ms: limits.countdownMs });
       party.countdown = setTimeout(startPlayback, limits.countdownMs, party);
+      info(party, `${member.username} started the music`);
     });
-    command("PLAY", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
+    command("PLAY", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party, member }) => {
       cancelCountdown(party);
-      party.play();
+      const changed = party.play();
       publish(party, "startsAt", "playback");
+      if (changed) infoOnce(party, "play", `${member.username} pressed play`);
     });
-    command("PAUSE", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
+    command("PAUSE", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party, member }) => {
       cancelCountdown(party);
-      party.pause();
+      const changed = party.pause();
       publish(party, "playback");
+      if (changed) infoOnce(party, "play", `${member.username} paused the music`);
     });
-    command("SEEK", { schema: schemas.SEEK, bucket: "control", role: "control" }, ({ party, data }) => {
+    command("SEEK", { schema: schemas.SEEK, bucket: "control", role: "control" }, ({ party, member, data }) => {
       party.seek(data.position);
       publish(party, "playback");
+      infoOnce(party, "seek", `${member.username} jumped to ${clock(party.positionMs())}`);
     });
-    command("CHANGE_INDEX", { schema: schemas.CHANGE_INDEX, bucket: "control", role: "control" }, ({ party, data }) => {
+    command("CHANGE_INDEX", { schema: schemas.CHANGE_INDEX, bucket: "control", role: "control" }, ({ party, member, data }) => {
       cancelCountdown(party);
+      const back = data.newIndex < party.currentIndex;
       if (data.newIndex < party.queue.length) {
         songOver(party, "skipped");
         countSong(party);
@@ -509,6 +546,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       const result = party.goTo(data.newIndex);
       publish(party, "queue", "playback", "votes");
       reveal(party, result);
+      infoOnce(party, "skip", `${member.username} ${back ? "went back to" : "skipped to"} ${nameOf(party.current)}`);
     });
     command("TRACK_ENDED", { schema: schemas.TRACK_ENDED, bucket: "control", quiet: true }, ({ party, member, data }) => {
       if (!party.acceptsEnd(member, data.trackId)) return;
@@ -527,25 +565,37 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       }
       const { resumes } = party.addTrack(member, data.track);
       publish(party, "queue", ...(resumes ? ["playback"] : []));
+      info(party, `${party.settings.mystery ? "Someone" : member.username} added ${nameOf(data.track)}`);
     });
     command("REMOVE_TRACK", { schema: schemas.TRACK_REF, bucket: "queue" }, ({ party, member, data }) => {
       if (party.current?.id === data.trackId) songOver(party, "removed");
+      const gone = party.queue.find((t) => t.id === data.trackId);
       party.removeTrack(data.trackId, member);
       publish(party, "queue", "playback", "votes");
+      // Taking back your own mystery song would give you away.
+      if (gone) info(party, `${gone.mystery ? "Someone" : member.username} removed ${nameOf(gone)}`);
     });
     command("UPVOTE_TRACK", { schema: schemas.TRACK_REF, bucket: "queue" }, ({ party, member, data }) => {
       party.toggleUpvote(data.trackId, member);
       publish(party, "queue");
+      const track = party.queue.find((t) => t.id === data.trackId);
+      if (track?.voters.includes(member.uid)) infoOnce(party, `vote ${member.uid} ${track.id}`, `${member.username} voted for ${nameOf(track)}`);
     });
-    command("PLAY_NEXT", { schema: schemas.TRACK_REF, bucket: "queue", role: "host" }, ({ party, data }) => {
+    command("PLAY_NEXT", { schema: schemas.TRACK_REF, bucket: "queue", role: "host" }, ({ party, member, data }) => {
       party.playNext(data.trackId);
       publish(party, "queue");
+      const track = party.queue.find((t) => t.id === data.trackId);
+      if (track) info(party, `${member.username} put ${nameOf(track)} next`);
     });
 
     // ---- Crowd ----
     command("VOTE_SKIP", { schema: schemas.IN_PARTY, bucket: "control" }, ({ party, member }) => {
       if (party.voteSkip(member)) skipByVote(party);
-      else publish(party, "votes");
+      else {
+        publish(party, "votes");
+        const { votes, required } = party.voteState();
+        info(party, `${member.username} wants to skip. ${required - votes} more to go`);
+      }
     });
     command("GUESS", { schema: schemas.GUESS, bucket: "control" }, ({ party, member, data }) =>
       party.guess(member, data.trackId, data.uid)

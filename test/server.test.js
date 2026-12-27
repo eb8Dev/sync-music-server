@@ -77,6 +77,36 @@ test("the host turns on the DJ lights for everyone", () =>
     assert.equal((await patch).settings.lights, true);
   }));
 
+test("the chat says who did what, once, and keeps the Mystery DJ's secret", () =>
+  withServer(async ({ client, enter }) => {
+    const h = await client(), g = await client();
+    const { id } = await enter(h, "CREATE_PARTY", { userId: "host-secret", username: "Meera" });
+    await enter(g, "JOIN_PARTY", { partyId: id, userId: "guest-secret", username: "Rajesh" });
+    const lines = [];
+    g.on("INFO", (l) => lines.push(l));
+    const does = async (s, e, d) => assert.equal((await s.emitWithAck(e, { partyId: id, ...d })).ok, true, e);
+    const said = async () => (await wait(1100), lines.splice(0));
+
+    await does(g, "ADD_TRACK", { track: { url: YT, title: "Naatu Naatu | RRR | NTR, Ram Charan | T-Series" } });
+    await does(h, "ADD_TRACK", { track: { url: YT2, title: "x".repeat(80) } });
+    assert.deepEqual(await said(), ["Rajesh added “Naatu Naatu”", `Meera added “${"x".repeat(47)}…”`]);
+
+    // On and off and on again, and a finger dragging along the song: one line each.
+    for (const e of ["PLAY", "PAUSE", "PLAY", "PAUSE"]) await does(h, e);
+    for (const position of [10, 30, 80]) await does(h, "SEEK", { position });
+    await does(h, "PAUSE"); // nothing changed, nothing to say
+    assert.deepEqual((await said()).sort(), ["Meera jumped to 1:20", "Meera paused the music"]);
+
+    await does(h, "CHANGE_INDEX", { newIndex: 1 });
+    await does(h, "UPDATE_SETTINGS", { settings: { lights: true, guestQueueing: true } });
+    assert.deepEqual((await said()).sort(), ["Meera turned on the DJ lights", `Meera skipped to “${"x".repeat(47)}…”`].sort());
+
+    await does(h, "UPDATE_SETTINGS", { settings: { mystery: true } });
+    await said();
+    await does(g, "ADD_TRACK", { track: { videoId: "aaaaaaaaaaa", title: "A guilty pleasure" } });
+    assert.deepEqual(await said(), ["Someone added “A guilty pleasure”"]);
+  }));
+
 test("every sticker gets through", () =>
   withServer(async ({ client, enter }) => {
     const h = await client(), g = await client();
