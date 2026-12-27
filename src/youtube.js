@@ -27,6 +27,9 @@ const isoToMs = (iso) => {
   return (((d * 24 + h) * 60 + min) * 60 + s) * 1000 || null;
 };
 const isLive = (item) => ![undefined, "none"].includes(item.snippet.liveBroadcastContent);
+const MUSIC = "10"; // YouTube's category
+/** Shorts and other clips. Shorts can be three minutes long, but then they nearly always say so. */
+const isClip = ({ title, durationMs }) => !!durationMs && (durationMs < 60000 || (durationMs <= 181000 && /#\s?(yt|youtube)?shorts?\b/i.test(title)));
 const unescape = (s) =>
   s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[e]);
 
@@ -45,33 +48,54 @@ function createYouTube({ apiKey = config.youtubeApiKey, dailySearches = config.y
   const api = (path, params) =>
     get(`https://www.googleapis.com/youtube/v3/${path}?${new URLSearchParams({ ...params, key: apiKey })}`);
 
+  const quotaDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" }); // when Google resets quota
   function spend() {
-    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" }); // when Google resets quota
+    const today = quotaDay();
     if (day !== today) [day, spent] = [today, 0];
     if (spent >= dailySearches) throw new AppError("SEARCH_LIMIT", "Search is maxed out for today. Paste a YouTube link instead.");
     spent += 1;
   }
 
-  async function runSearch(q) {
+  /** One page of results with their length and whether they're music. YouTube charges the same for 50 as for 5. */
+  async function find(q, extra = {}) {
     spend();
     const found = await api("search", {
-      part: "snippet", type: "video", videoEmbeddable: "true", videoSyndicated: "true", safeSearch: "moderate", maxResults: "20", q,
+      part: "snippet", type: "video", videoEmbeddable: "true", videoSyndicated: "true", safeSearch: "moderate", maxResults: "50", q, ...extra,
     });
     // A live stream has no shared position, so it can never be in sync.
-    const items = found.items.filter((i) => !isLive(i)).slice(0, 12);
+    const items = found.items.filter((i) => !isLive(i));
     const ids = items.map((i) => i.id.videoId);
-    const details = ids.length ? await api("videos", { part: "contentDetails", id: ids.join(",") }) : { items: [] };
-    const durations = new Map(details.items.map((i) => [i.id, isoToMs(i.contentDetails.duration)]));
-    return items.map((i) => ({
-      videoId: i.id.videoId,
-      title: unescape(i.snippet.title),
-      artist: unescape(i.snippet.channelTitle),
-      durationMs: durations.get(i.id.videoId) ?? null,
-    }));
+    const details = ids.length ? await api("videos", { part: "contentDetails,snippet", id: ids.join(",") }) : { items: [] };
+    const more = new Map(details.items.map((i) => [i.id, i]));
+    return items
+      .map((i) => {
+        const d = more.get(i.id.videoId);
+        return {
+          videoId: i.id.videoId,
+          title: unescape(i.snippet.title),
+          artist: unescape(i.snippet.channelTitle),
+          durationMs: isoToMs(d?.contentDetails?.duration),
+          music: d?.snippet?.categoryId === MUSIC,
+        };
+      })
+      .filter((v) => !isClip(v));
+  }
+
+  async function runSearch(q) {
+    let found = await find(q);
+    if (found.length < 4) {
+      // Mostly clips. Look again among music only, and settle for what we have if that fails.
+      const music = await find(q, { videoCategoryId: MUSIC }).catch(() => []);
+      found = [...found, ...music.filter((m) => !found.some((f) => f.videoId === m.videoId))];
+    }
+    const ordered = [...found.filter((v) => v.music), ...found.filter((v) => !v.music)];
+    return ordered.slice(0, 12).map(({ music, ...v }) => v);
   }
 
   return {
     enabled: !!apiKey,
+    /** Paid searches today, since this server started. */
+    usage: () => ({ used: day === quotaDay() ? spent : 0, limit: dailySearches }),
 
     async search(query) {
       const q = query.toLowerCase().replace(/\s+/g, " ").trim();

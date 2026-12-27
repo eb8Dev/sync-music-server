@@ -22,4 +22,7 @@ function connectFirestore() {
 
 const messaging = () => (admin.apps.length ? admin.messaging() : null);
 
-module.exports = { connectFirestore, messaging };
+/** Checks a sign-in token from the dashboard. */
+const verifySignIn = (token) => (admin.apps.length ? admin.auth().verifyIdToken(token) : Promise.reject(new Error("Firebase is off")));
+
+module.exports = { connectFirestore, messaging, verifySignIn };

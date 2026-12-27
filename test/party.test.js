@@ -197,6 +197,30 @@ test("search shares one request, caches it and respects the daily cap", async ()
   await assert.rejects(yt.search("other"), { code: "SEARCH_LIMIT" });
 });
 
+test("clips stay out of search, music comes first, and it looks again when only clips turn up", async () => {
+  const vid = (n) => String(n).repeat(11);
+  const all = {
+    1: ["bangles set", "PT6S", "22"], 2: ["my day #shorts", "PT2M50S", "22"], 3: ["a vlog", "PT9M", "22"],
+    4: ["Bangles, full song", "PT4M", "10"], 5: ["a short song", "PT1M40S", "10"], 6: ["#YoutubeShorts dance", "PT1M10S", "10"], 7: ["hour of hits", "PT1H", "10"],
+  };
+  const calls = [];
+  const yt = (general) => createYouTube({
+    apiKey: "k",
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/search")) calls.push(u.searchParams.get("videoCategoryId"));
+      const ids = u.pathname.endsWith("/search") ? (u.searchParams.has("videoCategoryId") ? [4, 5, 6] : general) : u.searchParams.get("id").split(",").map((i) => i[0]);
+      return { ok: true, json: async () => ({ items: ids.map((n) => u.pathname.endsWith("/search")
+        ? { id: { videoId: vid(n) }, snippet: { title: all[n][0], channelTitle: "c" } }
+        : { id: vid(n), contentDetails: { duration: all[n][1] }, snippet: { categoryId: all[n][2] } }) }) };
+    },
+  });
+  assert.deepEqual((await yt([1, 2, 3, 4, 5, 7]).search("bangles")).map((r) => r.videoId[0]), ["4", "5", "7", "3"]);
+  assert.deepEqual(calls, [null], "one paid search is enough");
+  assert.deepEqual((await yt([1, 2, 3]).search("bangles")).map((r) => r.videoId[0]), ["4", "5", "3"]);
+  assert.deepEqual(calls, [null, null, "10"]);
+});
+
 test("live streams stay out of search and can't be pasted either", async () => {
   const vid = (n) => String(n).repeat(11);
   const item = (n, live) => ({ id: { videoId: vid(n) }, snippet: { title: `t${n}`, channelTitle: "c", liveBroadcastContent: live } });

@@ -15,6 +15,8 @@ module.exports = {
   // When set, this server only passes everything on to that address.
   // Render was our first home; it sets RENDER by itself.
   forwardTo: (process.env.FORWARD_TO ?? (process.env.RENDER ? HOME : "")).replace(/\/$/, ""),
+  // Google accounts that may see the dashboard.
+  adminEmails: list((process.env.ADMIN_EMAILS || "").toLowerCase()),
   relaySecret: process.env.YOUTUBE_API_KEY || "",
   persistence: bool(process.env.PERSISTENCE, true),
   playStoreUrl: "https://play.google.com/store/apps/details?id=com.eb.sync_music",
@@ -41,6 +43,7 @@ module.exports = {
     maxCrewSize: 50,
     maxCrewsPerPerson: 20,
     crewCallEveryMs: 10 * 60 * 1000,
+    hostAwayMs: 30 * 1000,
     inviteEveryMs: 10 * 60 * 1000,
     awayPushDelayMs: 5000,
     awayPushForMs: 3 * 60 * 60 * 1000,

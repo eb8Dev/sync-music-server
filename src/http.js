@@ -8,7 +8,7 @@ const { parseVideoId } = require("./videoId");
 const schemas = require("./schemas");
 const { publicId } = require("./party");
 
-const STATUS = { PARTY_NOT_FOUND: 404, UNPLAYABLE: 422, BAD_INPUT: 400, SEARCH_LIMIT: 429, SEARCH_OFF: 503 };
+const STATUS = { SIGN_IN: 401, FORBIDDEN: 403, UNAVAILABLE: 503, PARTY_NOT_FOUND: 404, UNPLAYABLE: 422, BAD_INPUT: 400, SEARCH_LIMIT: 429, SEARCH_OFF: 503 };
 const CODE = /^[A-Z0-9]{6}$/;
 
 const page = (title, body) => `<!doctype html>
@@ -19,7 +19,7 @@ h1{font-size:44px;line-height:1;margin:0;max-width:11ch}p{margin:0 0 16px;color:
 b{letter-spacing:.12em;color:#ffb627}a{display:block;text-align:center;padding:17px 24px;border-radius:99px;font-weight:700;text-decoration:none;background:#ffb627;color:#150a26}
 a+a{background:none;color:#f7f2ff;box-shadow:inset 0 0 0 2px #4a2f74}</style></head><body>${body}</body></html>`;
 
-function createApp({ store, youtube, events }) {
+function createApp({ store, youtube, events, stats }) {
   const app = express();
   const relay = relayKey(config.relaySecret);
   app.set("trust proxy", 1);
@@ -108,6 +108,12 @@ function createApp({ store, youtube, events }) {
     const now = Date.now();
     for (const { name, ago, props } of list) events?.log(`app_${name}`, { ...props, uid: publicId(userId), client }, now - ago);
     res.status(204).end();
+  });
+  // ---- The private dashboard ----
+  api.options("/stats", (req, res) => res.set({ "Access-Control-Allow-Headers": "authorization", "Access-Control-Max-Age": "86400" }).status(204).end());
+  api.get("/stats", limit(30), async (req, res) => {
+    const days = Math.min(30, Math.max(1, Math.trunc(Number(req.query.days)) || 7));
+    res.set("Cache-Control", "no-store").json(await stats.get(req.get("authorization"), days));
   });
   app.use("/api/v1", api);
 

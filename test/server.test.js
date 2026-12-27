@@ -89,6 +89,53 @@ test("every sticker gets through", () =>
     }
   }));
 
+test("when the host is gone a while, everyone gets the controls, until they're back", async () => {
+  const { limits } = require("../src/config");
+  const before = limits.hostAwayMs;
+  limits.hostAwayMs = 150;
+  try {
+    await withServer(async ({ client, enter, store }) => {
+      const h = await client(), a = await client(), b = await client();
+      const { id } = await enter(h, "CREATE_PARTY", { userId: "host-secret", username: "H" });
+      await enter(a, "JOIN_PARTY", { partyId: id, userId: "a-secret-id", username: "A" });
+      await enter(b, "JOIN_PARTY", { partyId: id, userId: "b-secret-id", username: "B" });
+      await h.emitWithAck("ADD_TRACK", { partyId: id, track: { url: YT, title: "one" } });
+      await h.emitWithAck("ADD_TRACK", { partyId: id, track: { url: YT2, title: "two" } });
+      const controls = (s) => new Promise((r) => { const f = (p) => p.settings && (s.off("PARTY_PATCH", f), r(p.settings.guestControls)); s.on("PARTY_PATCH", f); });
+      const does = async (s, e, d) => (await s.emitWithAck(e, { partyId: id, ...d })).code || "ok";
+
+      let change = controls(a);
+      await h.emitWithAck("LEAVE_PARTY", {});
+      assert.equal(await does(a, "PLAY"), "FORBIDDEN", "a blink of bad signal changes nothing");
+      assert.equal(await change, true);
+      // The party never began, and they can still start it.
+      assert.equal(await does(a, "COUNTDOWN"), "ok");
+      assert.equal(await does(b, "PLAY"), "ok");
+      assert.equal(await does(b, "PAUSE"), "ok");
+      assert.equal(await does(a, "CHANGE_INDEX", { newIndex: 1 }), "ok");
+      for (const [e, d] of [["END_PARTY"], ["UPDATE_SETTINGS", { settings: { mystery: true } }], ["KICK_USER", { targetId: b.id }]]) assert.equal(await does(a, e, d), "FORBIDDEN", e);
+      assert.equal(store.get(id).settings.guestControls, false, "the host's own choice is kept");
+
+      change = controls(a);
+      const state = await enter(h, "JOIN_PARTY", { partyId: id, userId: "host-secret", username: "H" });
+      assert.equal(await change, false);
+      assert.ok(state);
+      assert.equal(await does(a, "PLAY"), "FORBIDDEN");
+
+      // Back within the time: nothing happens. Putting the app away counts as gone.
+      await h.emitWithAck("AWAY", { partyId: id, away: true });
+      await h.emitWithAck("AWAY", { partyId: id, away: false });
+      await wait(220);
+      assert.equal(await does(a, "PLAY"), "FORBIDDEN");
+      await h.emitWithAck("AWAY", { partyId: id, away: true });
+      await wait(220);
+      assert.equal(await does(a, "PLAY"), "ok");
+    });
+  } finally {
+    limits.hostAwayMs = before;
+  }
+});
+
 test("outsiders can't post into a party", () =>
   withServer(async ({ client, enter }) => {
     const h = await client(), x = await client();

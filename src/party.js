@@ -49,12 +49,13 @@ class Party {
     this.chat = [];
     this.rev = 0;
     this.countdown = null; // running start timer
+    this.hostAway = false; // the host has been gone a while, so everyone has the controls
     this.away = new Map(); // uid -> { token, at, sent }: people who closed the app but didn't leave
   }
 
   // ---- Saving ----
   toJSON() {
-    const { members, skipVotes, guesses, chat, rev, countdown, away, ...saved } = this;
+    const { members, skipVotes, guesses, chat, rev, countdown, away, hostAway, ...saved } = this;
     return saved;
   }
 
@@ -91,6 +92,10 @@ class Party {
     // A host who has the app closed can't tell us when a song ends, so others may.
     for (const [socketId, m] of this.members) if (this.isHostUser(m.userId) && !m.away) return socketId;
     return null;
+  }
+  /** The settings as they work right now. The host's own choice stays as it was. */
+  get liveSettings() {
+    return this.hostAway ? { ...this.settings, guestControls: true } : this.settings;
   }
   person(member) {
     return (this.stats.people[member.uid] ??= {

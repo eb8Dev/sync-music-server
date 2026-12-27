@@ -81,7 +81,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     queue: (p) => ({ queue: p.publicQueue() }),
     playback: (p) => ({ playback: p.playback() }),
     members: (p) => ({ members: p.publicMembers(), hostPresent: !!p.hostSocketId }),
-    settings: (p) => ({ settings: p.settings }),
+    settings: (p) => ({ settings: p.liveSettings }),
     votes: (p) => ({ votes: { ...p.voteState(), voters: [...p.skipVotes] } }),
     theme: (p) => ({ themeIndex: p.themeIndex }),
     crew: (p) => ({ crew: p.crew }),
@@ -94,7 +94,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       room.emit("PARTY_SIZE", { size: p.members.size });
       room.emit("MEMBERS_LIST", p.publicMembers());
     },
-    settings: (p, room) => room.emit("SETTINGS_UPDATE", p.settings),
+    settings: (p, room) => room.emit("SETTINGS_UPDATE", p.liveSettings),
     votes: (p, room) => room.emit("VOTE_UPDATE", p.voteState()),
     theme: (p, room) => room.emit("THEME_UPDATE", { themeIndex: p.themeIndex }),
     crew: () => {},
@@ -124,7 +124,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       size: party.members.size,
       queue: party.publicQueue(),
       members: party.publicMembers(),
-      settings: party.settings,
+      settings: party.liveSettings,
       themeIndex: party.themeIndex,
       ...party.playback(),
       // v2 only; v1 ignores these
@@ -203,6 +203,8 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     }
     party.away.clear();
     clearTimeout(party.countdown);
+    clearTimeout(hostTimers.get(party.id));
+    hostTimers.delete(party.id);
     toAll(party).emit("PARTY_ENDED", { message, recap });
     io.in([v1(party.id), v2(party.id)]).socketsLeave([v1(party.id), v2(party.id)]);
     store.remove(party.id, how);
@@ -249,6 +251,34 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     party.countdown = null;
   }
 
+  // ---- When the host is gone ----
+  const hostTimers = new Map(); // party id -> timer
+  /** Without a host nobody could pause or skip. After a while everyone can, until the host is back. */
+  function watchHost(party) {
+    const gone = !party.hostSocketId && party.present.length > 0;
+    if (!gone) {
+      clearTimeout(hostTimers.get(party.id));
+      hostTimers.delete(party.id);
+      if (!party.hostAway) return;
+      party.hostAway = false;
+      if (!store.get(party.id)) return;
+      publish(party, "settings");
+      if (party.hostSocketId && !party.settings.guestControls) info(party, "The host is back on the controls.");
+      return;
+    }
+    if (party.hostAway || hostTimers.has(party.id)) return;
+    const timer = setTimeout(() => {
+      hostTimers.delete(party.id);
+      if (!store.get(party.id) || party.hostSocketId || !party.present.length) return;
+      party.hostAway = true;
+      publish(party, "settings");
+      events?.log("host_away", { party: party.id, people: party.present.length });
+      if (!party.settings.guestControls) info(party, "The host is away, so everyone has the controls.");
+    }, limits.hostAwayMs);
+    timer.unref();
+    hostTimers.set(party.id, timer);
+  }
+
   // ---- Joining and leaving ----
   function enter(socket, party, input) {
     // One party per connection: joining another one leaves the first.
@@ -281,6 +311,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       io.to(v1(party.id)).emit("HOST_UPDATE", { hostId: socket.id, hostUserId: party.hostUid });
     }
     if (!returning) socket.to([v1(party.id), v2(party.id)]).emit("INFO", `${member.username} joined`);
+    watchHost(party);
     return { partyId: party.id };
   }
 
@@ -302,6 +333,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
     // Someone leaving can tip a skip vote that was one short.
     const vote = party.voteState();
     if (vote.enabled && vote.votes >= vote.required && party.current) skipByVote(party);
+    watchHost(party);
   }
 
   function skipByVote(party) {
@@ -351,7 +383,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
             if (!member) throw new AppError("NOT_IN_PARTY", "Join the party first.");
             const isHost = party.isHostUser(member.userId);
             if (role === "host" && !isHost) throw new AppError("FORBIDDEN", "Only the host can do that.");
-            if (role === "control" && !isHost && !party.settings.guestControls) {
+            if (role === "control" && !isHost && !party.liveSettings.guestControls) {
               throw new AppError("FORBIDDEN", "The host is on the controls.");
             }
           }
@@ -448,7 +480,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
       arm(party);
       publish(party, "startsAt");
     });
-    command("COUNTDOWN", { schema: schemas.IN_PARTY, bucket: "control", role: "host" }, ({ party }) => {
+    command("COUNTDOWN", { schema: schemas.IN_PARTY, bucket: "control", role: "control" }, ({ party }) => {
       if (!party.current) throw new AppError("QUEUE_EMPTY", "Add a song first.");
       if (party.isPlaying || party.countdown) return;
       io.to(v2(party.id)).emit("COUNTDOWN", { ms: limits.countdownMs });
@@ -566,6 +598,7 @@ function attachRealtime(httpServer, store, { db = null, people, push, events = n
         stepAway(party, member.uid);
       } else party.away.delete(member.uid);
       publish(party, "members", "votes");
+      watchHost(party);
     });
     command("SAVE_CREW", { schema: schemas.SAVE_CREW, bucket: "session" }, async ({ party, member, data }) => {
       if (party.crew) throw new AppError("DUPLICATE", "This party already has a crew. Join it.");
